@@ -1,6 +1,6 @@
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 import { orderLabel } from "../src/lib/format";
-import { cardPaid, cloud, cloudShopOn, cloudShopSkip, itemId, makeCloudShop, owner, serving, type CloudShop } from "./cloud-shop";
+import { cardPaid, cloud, cloudShopOn, cloudShopSkip, fakeStripe, itemId, makeCloudShop, owner, refundSettled, serving, type CloudShop } from "./cloud-shop";
 
 /**
  * The ordering site against a real Dan cloud, on a shop of its own made for
@@ -223,13 +223,69 @@ test("a card order is paid on the bill and reaches the shop once Stripe says so"
   await expect(page.getByTestId("card-payment")).toHaveCount(0);
 });
 
-test("a table's link makes an eat-in order that is brought to that table", async ({ page, request }) => {
+test("a card order the shop turns down: the customer is told it could not be taken, and follows the refund until Stripe makes it (DAN-131)", async ({ page, request }) => {
+  // The cloud refunds a cancelled order every ten seconds.
+  test.setTimeout(120_000);
+  await page.route("https://js.stripe.com/**", (route) => route.fulfill({ contentType: "application/javascript", body: STRIPE_STUB }));
+  // Stripe holds this shop's refunds as pending for now, as when its balance is short.
+  await request.post(`${fakeStripe}/__refunds/pending?account=${shop.account}`);
+  try {
+    await freshMenu(page);
+    const name = `Turned down ${Date.now()}`;
+    await checkout(page, "card", name);
+    await page.getByTestId("pay-button").click();
+    await cardPaid(request, shop);
+    const status = page.getByTestId("order-status");
+    await expect(status).toHaveAttribute("data-status", "new", { timeout: 15_000 });
+
+    // The shop turns it down from the ticket; the page follows live.
+    const { orders } = await call<{ orders: { id: string; customerName: string }[] }>(request, "{ orders { id customerName } }");
+    const id = orders.find((order) => order.customerName === name)!.id;
+    await call(request, "mutation($id: ID!) { rejectOrder(id: $id) { id } }", { id });
+    await expect(status).toHaveAttribute("data-status", "cancelled", { timeout: 15_000 });
+    await expect(page.getByTestId("order-message")).toHaveText("Sorry, the shop could not take your order this time.");
+    const refund = page.getByTestId("order-refund");
+    await expect(refund).toHaveAttribute("data-refund", "pending", { timeout: 30_000 });
+    await expect(refund).toHaveText("Your card payment is being refunded in full. Stripe is still sending it, which can take a few days.");
+
+    // Stripe makes it: its notice reaches the cloud, and the page says so.
+    await refundSettled(request, shop, "succeeded");
+    await expect(refund).toHaveAttribute("data-refund", "refunded", { timeout: 15_000 });
+    await expect(refund).toHaveText("Your card payment has been refunded in full. It can take a few days to show.");
+  } finally {
+    await request.post(`${fakeStripe}/__refunds/ok?account=${shop.account}`);
+  }
+});
+
+test("a table's card joins the table, its order is brought there, and the table closes once paid (DAN-130)", async ({ page, request }) => {
   // One way of service (DAN-89): the shop changes to table service for this test, and back.
   await call(request, "mutation($s: OrderingSettingsInput!) { updateOrderingSettings(settings: $s) { __typename } }", { s: serving("table") });
   try {
+    // The owner lays out the table; it gets its card's code.
+    const laid = await call<{ saveFloorPlan: { tables: { id: string; name: string }[] } }>(
+      request,
+      "mutation($p: FloorPlanInput!) { saveFloorPlan(plan: $p) { tables { id name } } }",
+      { p: { areas: [], tables: [{ id: `tpatio${Date.now()}`, name: "Patio 2", areaId: null }] } },
+    );
+    const tableId = laid.saveFloorPlan.tables[0].id;
+    const codes = await call<{ tableCodes: { tableId: string; code: string }[] }>(request, "{ tableCodes { tableId code } }");
+    const code = codes.tableCodes.find((entry) => entry.tableId === tableId)!.code;
+
+    // A typed `?table=` orders nothing at a table: it says to scan the code.
     await freshMenu(page, `${site()}?table=Patio%202`);
+    await expect(page.getByTestId("table-notice")).toHaveAttribute("data-notice", "old_link");
+    await expect(page.getByTestId("ordering-for")).not.toContainText("Patio 2");
+
+    // The card: the phone joins the table and goes on to the menu, whose address carries the table's key, never its name.
+    await page.goto(`${site()}/t/${code}`);
+    await expect(page).toHaveURL(new RegExp(`/${shop.address}/?\\?t=${tableId}&k=[0-9a-f]{64}$`));
     await expect(page.getByTestId("ordering-for")).toHaveText(/Eat in · Table Patio 2/);
+    await expect(page.getByTestId("table-notice")).toHaveCount(0);
+    const sent = page.waitForRequest((asked) => asked.url().includes("/graphql") && (asked.postData() ?? "").includes("placeOrder"));
     await checkout(page, "at_shop", `Table ${Date.now()}`);
+    const input = (JSON.parse((await sent).postData()!) as { variables: { input: { table: string | null; tableToken?: string } } }).variables.input;
+    expect(input.table).toBeNull();
+    expect(input.tableToken).toMatch(/^[0-9a-f]{64}$/);
     await expect(page.getByTestId("order-status")).toBeVisible({ timeout: 10_000 });
     await expect(page.getByTestId("order-table")).toContainText("Patio 2");
     await expect(page.getByTestId("order-number")).toHaveText(/#\d+/, { timeout: 10_000 });
@@ -244,6 +300,12 @@ test("a table's link makes an eat-in order that is brought to that table", async
       await move(request, placed.id, next);
       await expect(page.getByTestId("order-message")).toContainText(words, { timeout: 5000 });
     }
+
+    // Staff close the table: the phone is no longer at it, and the menu says so.
+    await call(request, "mutation($t: String!) { closeTable(tableId: $t) }", { t: tableId });
+    await page.goto(site());
+    await expect(page.getByTestId("table-notice")).toHaveAttribute("data-notice", "closed", { timeout: 10_000 });
+    await expect(page.getByTestId("table-notice")).toContainText("This table is closed. Scan the code on your table to order again.");
   } finally {
     await call(request, "mutation($s: OrderingSettingsInput!) { updateOrderingSettings(settings: $s) { __typename } }", { s: serving("collection") });
   }

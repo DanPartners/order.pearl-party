@@ -21,9 +21,23 @@ describe("what a visit may order", () => {
     expect(offerFor(basic, null)).toEqual({ open: true, reason: null, ways: ["collection"] });
   });
 
+  it("takes nothing new from a table while its bill is out (DAN-130)", () => {
+    expect(offerFor(basic, "7", true)).toEqual({ open: false, reason: "table_paying", ways: [] });
+    expect(offerFor({ ...basic, open: false }, "7", true)).toMatchObject({ reason: "paused" });
+    expect(offerFor(basic, null, true)).toMatchObject({ open: true });
+  });
+
   it("falls back to collection when table ordering is off, or takes no order", () => {
     expect(offerFor({ ...basic, table: false }, "7")).toEqual({ open: true, reason: "table_off", ways: ["collection"] });
     expect(offerFor({ ...basic, table: false, collection: false, delivery: true }, "7")).toEqual({ open: false, reason: "table_off", ways: [] });
+  });
+
+  it("takes table orders and collection together where the shop has both on (DAN-143): the table's link orders to the table, any other visit collects", () => {
+    const both = { ...basic, table: true, collection: true, delivery: true, deliveryFeePence: 250, deliveryMinimumPence: 1000 };
+    expect(offerFor(both, "12")).toEqual({ open: true, reason: null, ways: ["eat_in"] });
+    expect(offerFor(both, null)).toEqual({ open: true, reason: null, ways: ["collection", "delivery"] });
+    // Table service alone: only by a table's code.
+    expect(offerFor({ ...both, collection: false, delivery: false }, null)).toEqual({ open: false, reason: "table_only", ways: [] });
   });
 
   it("is nothing when the shop takes no online orders, and only by table when that is all", () => {

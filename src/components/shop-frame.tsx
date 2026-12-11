@@ -1,20 +1,28 @@
 "use client";
 
 import Link from "next/link";
+import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { primaryName, secondaryName } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
+import { chooseLanguage, OWN_NAME, TAG, useMenuReading, type MenuLanguage } from "@/lib/menu-languages";
+import type { Locale } from "@/lib/storage";
 import { errorKey } from "@/lib/i18n";
 import { useSitePath } from "@/lib/use-site-path";
-import { adoptTableFromAddress, setTable, useTable } from "@/lib/table";
+import { sitePath } from "@/lib/site";
+import { adoptTableFromAddress, followTable, seatClosed, seatNow, setSeat, setTableNotice, useSeat, useTableNotice } from "@/lib/table";
 import { retryShop, useShop } from "@/lib/use-shop";
 import { offerFor } from "@/lib/ordering";
 import { photoUrl } from "@/lib/api";
 import { brandLogo } from "@/lib/brand";
+import { clearTableCalls, setTableCalls } from "@/lib/calls";
+import { clearTableCart, setTableCart } from "@/lib/table-cart";
 import type { Menu, Shop } from "@/lib/types";
+import { CallStaff } from "./call-staff";
 import { DemoRibbon } from "./demo";
 import { DanMark } from "./mark";
 import { BACK } from "./page-transition";
+import { ChevronDown } from "lucide-react";
 import { Collapse } from "@/stageshow/kit/motion/Collapse";
 import { Button, LinkButton, Notice, Segment, Segmented } from "./ui";
 
@@ -26,13 +34,21 @@ import { Button, LinkButton, Notice, Segment, Segmented } from "./ui";
  */
 export function ShopFrame({ children, home = false }: { children: (shop: Shop, menu: Menu) => React.ReactNode; home?: boolean }) {
   const { t, locale, setLocale } = useI18n();
+  // More languages for the menu's names (DAN-137), where the shop offers them.
+  const { offered, reading } = useMenuReading();
   const path = useSitePath();
   const state = useShop();
-  const table = useTable();
-  const offer = state.status === "ready" ? offerFor(state.shop.ordering, table) : null;
+  const router = useRouter();
+  const pathname = usePathname();
+  const seat = useSeat();
+  const table = seat?.name ?? null;
+  const tableNotice = useTableNotice();
+  const offer = state.status === "ready" ? offerFor(state.shop.ordering, table, seat?.status === "paying") : null;
   const ordering = !offer
     ? t("collectionOnly")
-    : !offer.open
+    : offer.reason === "table_paying"
+      ? `${t("eatInAt")} ${table}`
+      : !offer.open
       ? t(offer.reason === "paused" ? "closedForNow" : "orderingClosed")
       : offer.ways.includes("eat_in")
         ? `${t("eatInAt")} ${table}`
@@ -43,8 +59,34 @@ export function ShopFrame({ children, home = false }: { children: (shop: Shop, m
   // A demo shop (DAN-110): the cloud's answer says so.
   const demo = state.status === "ready" && state.shop.demo === true;
 
-  // A table's QR link (`/?table=3`) says where the customer is sitting.
-  useEffect(() => adoptTableFromAddress(window.location.search), []);
+  // A table's link (`/?t=<table>&k=<key>`, DAN-130) says where the guest is sitting; an old card's `?table=3` is set aside.
+  useEffect(() => {
+    void adoptTableFromAddress(window.location.search);
+  }, []);
+
+  // The table is followed live: paid or closed, the phone goes back to the first screen (its order's own page stays). Its calls to
+  // staff come with it (DAN-132), and its shared cart (DAN-136).
+  const seatToken = seat?.token ?? null;
+  useEffect(() => {
+    if (!seatToken) {
+      clearTableCalls();
+      clearTableCart();
+      return;
+    }
+    return followTable(seatToken, {
+      onData: (now) => {
+        seatNow(seatToken, now);
+        setTableCalls(seatToken, now);
+        setTableCart(seatToken, now);
+      },
+      onClosed: () => {
+        seatClosed();
+        clearTableCalls();
+        clearTableCart();
+        if (!home && !pathname?.startsWith("/order/")) router.replace(sitePath("/"));
+      },
+    });
+  }, [seatToken, home, pathname, router]);
 
   useEffect(() => {
     if (state.status === "ready") document.title = `${state.shop.name} · ${ordering}`;
@@ -86,14 +128,18 @@ export function ShopFrame({ children, home = false }: { children: (shop: Shop, m
               </span>
             )}
           </Link>
-          <Segmented label="Language" className="shrink-0">
-            <Segment pressed={locale === "en"} onClick={() => setLocale("en")}>
-              EN
-            </Segment>
-            <Segment pressed={locale === "zh-Hant"} onClick={() => setLocale("zh-Hant")}>
-              <span className="font-zh font-medium">中文</span>
-            </Segment>
-          </Segmented>
+          {offered.length > 0 ? (
+            <LanguagePicker locale={locale} reading={reading} offered={offered} />
+          ) : (
+            <Segmented label="Language" className="shrink-0">
+              <Segment pressed={locale === "en"} onClick={() => setLocale("en")}>
+                EN
+              </Segment>
+              <Segment pressed={locale === "zh-Hant"} onClick={() => setLocale("zh-Hant")}>
+                <span className="font-zh font-medium">中文</span>
+              </Segment>
+            </Segmented>
+          )}
         </div>
       </header>
 
@@ -110,9 +156,39 @@ export function ShopFrame({ children, home = false }: { children: (shop: Shop, m
           </div>
         ) : null}
         {/* Why nothing can be ordered, said here once, on the menu (DAN-114): the bar above carries the short word on every page, and the shop's own panel does not repeat it. A state, not an error, so not in red. */}
-        {home && offer && !offer.open ? (
+        {home && offer && !offer.open && !(offer.reason === "table_only" && tableNotice) ? (
           <div className="mb-4" data-testid="not-ordering" data-reason={offer.reason}>
-            <Notice tone="warn">{t(offer.reason === "paused" ? "shopClosedNow" : offer.reason === "table_off" ? "tableOff" : offer.reason === "table_only" ? "tableOnly" : "notTakingOrders")}</Notice>
+            <Notice tone="warn">
+              {t(
+                offer.reason === "paused"
+                  ? "shopClosedNow"
+                  : offer.reason === "table_off"
+                    ? "tableOff"
+                    : offer.reason === "table_only"
+                      ? "tableOnly"
+                      : offer.reason === "table_paying"
+                        ? "tablePaying"
+                        : "notTakingOrders",
+              )}
+            </Notice>
+          </div>
+        ) : null}
+        {/* Why the phone is not at a table (DAN-130): it closed, an old card's link, or the shop's refusal. Collection, where the shop offers it, is a tap away. */}
+        {state.status === "ready" && tableNotice && !seat ? (
+          <div className="mb-4 space-y-2 sm:flex sm:items-center sm:gap-3 sm:space-y-0" data-testid="table-notice" data-notice={tableNotice}>
+            <Notice tone="warn" className="sm:flex-1">
+              {t(errorKey(tableNotice))}
+            </Notice>
+            {["table_not_open", "rate_limited", "unreachable", "error"].includes(tableNotice) && typeof window !== "undefined" && new URLSearchParams(window.location.search).has("k") ? (
+              <Button variant="line" onClick={() => void adoptTableFromAddress(window.location.search)} data-testid="table-retry">
+                {t("retry")}
+              </Button>
+            ) : null}
+            {offer?.open && offer.ways.includes("collection") ? (
+              <Button variant="line" onClick={() => setTableNotice(null)} data-testid="table-notice-collection">
+                {t("collectionOnly")}
+              </Button>
+            ) : null}
           </div>
         ) : null}
         {offer?.open && offer.reason === "table_off" ? (
@@ -120,14 +196,16 @@ export function ShopFrame({ children, home = false }: { children: (shop: Shop, m
             <Notice tone="warn" className="sm:flex-1">
               {t("tableOff")} {t("tableOffCollection")}
             </Notice>
-            <Button variant="line" onClick={() => setTable(null)}>
+            <Button variant="line" onClick={() => setSeat(null)}>
               {t("collectionOnly")}
             </Button>
           </div>
         ) : null}
+        {/* Call staff (DAN-132): at a table, where the shop takes calls. */}
+        {state.status === "ready" && seatToken ? <CallStaff token={seatToken} /> : null}
         {state.status === "ready" && table && offer?.ways.includes("eat_in") && (offer.ways.length > 1 || state.shop.ordering.collection) ? (
           <div className="mb-4">
-            <LinkButton className="text-sm" onClick={() => setTable(null)} data-testid="not-at-table">
+            <LinkButton className="text-sm" onClick={() => setSeat(null)} data-testid="not-at-table">
               {t("notAtTable")}
             </LinkButton>
           </div>
@@ -194,5 +272,36 @@ export function ShopLogo({ shop, size = "size-11" }: { shop: Shop; size?: string
     // The cloud's own photo address, already sized.
     // eslint-disable-next-line @next/next/no-img-element
     <img src={src} alt="" className={`${size} shrink-0 rounded-xl border border-rule bg-white object-contain`} onError={() => setFailed(src)} data-testid="shop-logo" />
+  );
+}
+
+/**
+ * The language, where the shop offers more for its menu (DAN-137): English
+ * and Traditional Chinese, then the shop's others, each in its own words.
+ * Only the menu's names change with the others; the page's own words stay in
+ * English, or Traditional Chinese for Simplified.
+ */
+function LanguagePicker({ locale, reading, offered }: { locale: Locale; reading: MenuLanguage | null; offered: MenuLanguage[] }) {
+  return (
+    <label className="relative inline-flex shrink-0 items-center rounded-full bg-tint-2">
+      <span className="sr-only">Language</span>
+      <select
+        value={reading ?? locale}
+        onChange={(event) => chooseLanguage(event.target.value as Locale | MenuLanguage)}
+        className="press min-h-11 max-w-36 cursor-pointer appearance-none truncate rounded-full bg-transparent py-1 pr-8 pl-3.5 font-display text-sm text-ink"
+        data-testid="language-picker"
+      >
+        <option value="en">English</option>
+        <option value="zh-Hant" lang="zh-Hant">
+          繁體中文
+        </option>
+        {offered.map((code) => (
+          <option key={code} value={code} lang={TAG[code]}>
+            {OWN_NAME[code]}
+          </option>
+        ))}
+      </select>
+      <ChevronDown aria-hidden className="pointer-events-none absolute right-2.5 size-4 text-ink-soft" />
+    </label>
   );
 }

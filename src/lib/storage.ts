@@ -2,6 +2,7 @@
 
 import { useSyncExternalStore } from "react";
 import { parse, type Basket } from "./basket";
+import { readingOf, type MenuLanguage } from "./languages";
 import { shopKey } from "./site";
 
 /**
@@ -12,15 +13,16 @@ import { shopKey } from "./site";
  * Storage can be missing (private mode), so every read and write is guarded.
  */
 export type Locale = "en" | "zh-Hant";
-export type Local = {
-  locale: Locale;
-  basket: Basket;
-  /** False once the customer has turned the 3D cup off: a drink's picture is shown in its place. */
-  threeD: boolean;
-};
+/**
+ * `locale`: the page's own words. `reading`: a further language the menu's
+ * names are read in (DAN-137), or none for English and Traditional Chinese.
+ * `threeD`: false once the customer has turned the 3D cup off, so a drink's
+ * picture is shown in its place (DAN-127).
+ */
+export type Local = { locale: Locale; reading: MenuLanguage | null; basket: Basket; threeD: boolean };
 
 const KEY = "dan.customer.v1";
-const EMPTY: Local = { locale: "en", basket: [], threeD: true };
+const EMPTY: Local = { locale: "en", reading: null, basket: [], threeD: true };
 let cache: Local | null = null;
 const listeners = new Set<() => void>();
 
@@ -29,7 +31,12 @@ function read(): Local {
     const raw = window.localStorage.getItem(shopKey(KEY));
     if (!raw) return EMPTY;
     const value = JSON.parse(raw) as Partial<Local>;
-    return { locale: value.locale === "zh-Hant" ? "zh-Hant" : "en", basket: parse(value.basket), threeD: value.threeD !== false };
+    return {
+      locale: value.locale === "zh-Hant" ? "zh-Hant" : "en",
+      reading: readingOf(value.reading),
+      basket: parse(value.basket),
+      threeD: value.threeD !== false,
+    };
   } catch {
     return EMPTY;
   }

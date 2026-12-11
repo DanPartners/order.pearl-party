@@ -5,22 +5,24 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { photoUrl } from "@/lib/api";
 import { CupPicture } from "@/cup/cup-picture";
 import { photoOf } from "@/cup/photos";
-import { add, countOf, extrasFor, firstChoices, MAX_QTY, plain } from "@/lib/basket";
+import { countOf, extrasFor, firstChoices, MAX_QTY, plain } from "@/lib/basket";
 import { carried, ownLabels } from "@/lib/constraints";
 import { drinkTint, isDrinkBuilderItem, resolveDrinkVisual } from "@/lib/drink-visuals";
 import { formatPence, primaryName, secondaryName } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
-import { useLocal, writeLocal } from "@/lib/storage";
+import { refs, secondaryZh, useMenuNames, useMenuReading } from "@/lib/menu-languages";
 import { offerFor } from "@/lib/ordering";
 import { useConstraintGroups } from "@/lib/use-shop";
 import { useMedia, prefersStill } from "@/lib/use-media";
-import { useTable } from "@/lib/table";
+import { useSeat } from "@/lib/table";
+import { useOrderBasket } from "@/lib/use-order-basket";
 import type { Addon, Category, Menu, MenuItem, Shop } from "@/lib/types";
 import { BillSheet, useBillOpen } from "./bill-sheet";
 import { DishChooser } from "./dish-chooser";
 import { DrinkStudio, type CupFrom } from "./drink-studio";
 import { Figure } from "./rolling";
 import { ShopFrame } from "./shop-frame";
+import { TableSentNote } from "./table-cart";
 import { PlusIcon } from "./ui";
 import { YourOrder } from "./your-order";
 
@@ -36,12 +38,12 @@ export function MenuScreen({ startOpen = false }: { startOpen?: boolean }) {
 
 function MenuList({ shop, menu, startOpen }: { shop: Shop; menu: Menu; startOpen: boolean }) {
   const { t } = useI18n();
-  const { basket } = useLocal();
-  const table = useTable();
+  const ordering = useOrderBasket();
+  const seat = useSeat();
   const wide = useMedia(WIDE);
   // Browsing stays open; adding items only when this visit can order
-  // (a table link the shop does not take must first switch to collection).
-  const offer = offerFor(shop.ordering, table);
+  // (a table the shop does not take orders from must first switch to collection, and a table whose bill is out takes nothing new).
+  const offer = offerFor(shop.ordering, seat?.name ?? null, seat?.status === "paying");
   const canOrder = offer.open && offer.reason !== "table_off";
   const categories = useMemo(() => [...menu.categories].sort((a, b) => a.sort - b.sort).filter((category) => menu.items.some((item) => item.categoryId === category.id)), [menu.categories, menu.items]);
   const [choosing, setChoosing] = useState<{ item: MenuItem; from: CupFrom | null } | null>(null);
@@ -66,7 +68,7 @@ function MenuList({ shop, menu, startOpen }: { shop: Shop; menu: Menu; startOpen
           setFlying(null);
         },
         onAdd: (choice: { options: string[]; addons: string[]; qty: number }) =>
-          writeLocal({ basket: add(basket, { number: choosing.item.number, options: choice.options, addons: choice.addons }, choice.qty) }),
+          ordering.add({ number: choosing.item.number, options: choice.options, addons: choice.addons }, choice.qty),
       }
     : null;
 
@@ -110,6 +112,8 @@ function MenuList({ shop, menu, startOpen }: { shop: Shop; menu: Menu; startOpen
         {/* The bill: beside the menu on a wide screen, at the foot of the screen on a phone. */}
         <BillSheet shop={shop} menu={menu} wide={wide} startOpen={startOpen} />
       </div>
+      {/* Once another guest at the table has sent its order, where the bill was. */}
+      <TableSentNote />
 
       {/* A drink is built in the studio, its cup in view throughout (DAN-120); anything else has the item sheet. */}
       {choosing && chosen ? isDrinkBuilderItem(choosing.item) ? <DrinkStudio {...chosen} from={choosing.from} onLanded={() => setFlying(null)} /> : <DishChooser {...chosen} /> : null}
@@ -186,6 +190,8 @@ function HeroShapes() {
  */
 function CategoryTabs({ categories }: { categories: Category[] }) {
   const { t, locale } = useI18n();
+  // The guest's language changes the tabs' widths (DAN-137).
+  const { reading, names } = useMenuReading();
   const [active, setActive] = useState(categories[0]?.id ?? null);
   const quietUntil = useRef(0);
   const row = useRef<HTMLDivElement>(null);
@@ -231,7 +237,7 @@ function CategoryTabs({ categories }: { categories: Category[] }) {
     const resized = new ResizeObserver(place);
     if (container) resized.observe(container);
     return () => resized.disconnect();
-  }, [active, locale]);
+  }, [active, locale, reading, names]);
 
   if (categories.length < 2) return <div className="h-4" aria-hidden />;
   return (
@@ -251,12 +257,24 @@ function CategoryTabs({ categories }: { categories: Category[] }) {
             }}
             className={`press relative z-10 min-h-control shrink-0 cursor-pointer rounded-full px-4 whitespace-nowrap transition-colors duration-200 ${category.id === active ? "text-paper" : "text-ink-soft hover:text-ink"}`}
           >
-            <span className="font-display">{primaryName(category.nameEn, category.nameZh, locale)}</span>
-            {secondaryName(category.nameEn, category.nameZh, locale) ? <span className="ml-1.5 font-zh text-sm opacity-80">{secondaryName(category.nameEn, category.nameZh, locale)}</span> : null}
+            <CategoryTabName category={category} />
           </button>
         ))}
       </div>
     </nav>
+  );
+}
+
+/** A category's name on its tab, in the language the guest reads (DAN-137). */
+function CategoryTabName({ category }: { category: Category }) {
+  const shown = useMenuNames()(category.nameEn, category.nameZh, refs.category(category.id));
+  return (
+    <>
+      <span className="font-display" lang={shown.lang}>
+        {shown.primary}
+      </span>
+      {shown.secondary ? <span className={`ml-1.5 ${secondaryZh(shown)} text-sm opacity-80`}>{shown.secondary}</span> : null}
+    </>
   );
 }
 
@@ -281,8 +299,11 @@ function MenuSection({
   flying: number | null;
   onChoose: (item: MenuItem, from: CupFrom | null) => void;
 }) {
-  const { t, locale } = useI18n();
-  const { basket } = useLocal();
+  const { t } = useI18n();
+  // At a table, the table's shared cart (DAN-136): what everyone there has added.
+  const { basket } = useOrderBasket();
+  // In the language the guest reads (DAN-137), where the shop published one.
+  const heading = useMenuNames()(category.nameEn, category.nameZh, refs.category(category.id));
   // Cups stand four across beside the bill on a wide screen: at three they would be taller than the screen shows well.
   const cups = items.some((item) => isDrinkBuilderItem(item));
   const pictured = cups || items.some((item) => photoUrl(item.photo, "thumb"));
@@ -291,8 +312,8 @@ function MenuSection({
       <div className="mb-3 flex items-baseline justify-between gap-3">
         {/* The second name keeps to one piece: on a narrow phone it goes under the first, and is never broken mid-word. */}
         <h3 id={`category-title-${category.id}`} className="flex min-w-0 flex-wrap items-baseline gap-x-2 type-section">
-          <span>{primaryName(category.nameEn, category.nameZh, locale)}</span>
-          {secondaryName(category.nameEn, category.nameZh, locale) ? <span className="font-zh text-base font-normal whitespace-nowrap text-ink-soft">{secondaryName(category.nameEn, category.nameZh, locale)}</span> : null}
+          <span lang={heading.lang}>{heading.primary}</span>
+          {heading.secondary ? <span className={`${secondaryZh(heading)} text-base font-normal whitespace-nowrap text-ink-soft`}>{heading.secondary}</span> : null}
         </h3>
         <span className="shrink-0 type-hint text-ink-soft">{t("categoryCount").replace("{n}", String(items.length))}</span>
       </div>
@@ -350,14 +371,15 @@ function Dish({
 }) {
   const { t, locale } = useI18n();
   const constraintGroups = useConstraintGroups();
-  const { basket } = useLocal();
+  const ordering = useOrderBasket();
   const [failed, setFailed] = useState(false);
   const cup = useRef<HTMLSpanElement>(null);
   const look = useMemo(() => (layout === "cup" ? resolveDrinkVisual(item, firstChoices(item)) : null), [layout, item]);
   const groups = item.options ?? [];
   // An item with options, or an extra of its own or its category's the customer may tick: it is chosen before it is added.
   const asks = groups.length > 0 || dishAddons.some((addon) => !addon.required);
-  const name = primaryName(item.nameEn, item.nameZh, locale);
+  const shown = useMenuNames()(item.nameEn, item.nameZh, refs.item(item.id));
+  const name = shown.primary;
   const label = `${item.number} ${name}`;
   const photo = failed ? null : photoUrl(item.photo, "thumb");
   // An option that costs more makes the price a starting price.
@@ -365,13 +387,13 @@ function Dish({
   const price = from ? t("priceFrom").replace("{price}", formatPence(item.pricePence)) : formatPence(item.pricePence);
   const listsAllergens = item.allergens.length > 0 || groups.some((group) => group.choices.some((choice) => choice.allergens.length > 0));
   // The bill prints what was added (DAN-114): nothing flies to it.
-  const addOne = () => writeLocal({ basket: add(basket, plain(item.number), 1) });
+  const addOne = () => ordering.add(plain(item.number), 1);
   // Where the card's cup is and what it shows, its photo or its picture if drawn: it travels from here. A sold-out cup is grey, and stays.
   const choose = () => {
     const box = item.soldOut ? null : cup.current;
-    const shown = box?.querySelector<HTMLElement>(".cup-picture");
-    const photo = look && shown?.dataset.photo === "true" ? photoOf(look) : null;
-    onChoose(box ? { rect: box.getBoundingClientRect(), picture: shown?.dataset.drawn === "true" ? shown.querySelector("canvas") : null, photo } : null);
+    const picture = box?.querySelector<HTMLElement>(".cup-picture");
+    const photo = look && picture?.dataset.photo === "true" ? photoOf(look) : null;
+    onChoose(box ? { rect: box.getBoundingClientRect(), picture: picture?.dataset.drawn === "true" ? picture.querySelector("canvas") : null, photo } : null);
   };
 
   const soldOut = item.soldOut ? <span className="rounded-full bg-card px-2.5 py-0.5 type-tag whitespace-nowrap text-ink">{t("soldOut")}</span> : null;
@@ -417,8 +439,10 @@ function Dish({
           <button type="button" className="absolute inset-0 z-0 cursor-pointer rounded-card" aria-label={label} aria-haspopup="dialog" onClick={choose} />
           <span className={`pointer-events-none relative w-8 shrink-0 font-display text-lg tabular-nums ${item.soldOut ? "text-ink-soft" : "text-accent-ink"}`}>{item.number}</span>
           <div className="pointer-events-none relative min-w-0 flex-1">
-            <p className="type-sub leading-snug">{name}</p>
-            {secondaryName(item.nameEn, item.nameZh, locale) ? <p className="font-zh text-ink-soft">{secondaryName(item.nameEn, item.nameZh, locale)}</p> : null}
+            <p className="type-sub leading-snug" lang={shown.lang}>
+              {name}
+            </p>
+            {shown.secondary ? <p className={`${secondaryZh(shown)} text-ink-soft`}>{shown.secondary}</p> : null}
             {item.descriptionEn ? <p className="clamp-2 mt-1 type-hint text-ink-soft">{item.descriptionEn}</p> : null}
             {mark ? <p className="mt-1.5">{mark}</p> : null}
             {carries}
@@ -433,8 +457,6 @@ function Dish({
     );
   }
 
-  const second = secondaryName(item.nameEn, item.nameZh, locale);
-
   if (look) {
     return (
       <li className="rise" style={{ "--i": index } as React.CSSProperties} data-testid={`dish-${item.number}`}>
@@ -448,8 +470,10 @@ function Dish({
             {soldOut || inOrder ? <span className="absolute top-2 right-2">{soldOut ?? inOrder}</span> : null}
           </div>
           <div className="pointer-events-none relative flex flex-1 flex-col px-3 pb-3">
-            <p className="font-display text-[1.02rem] leading-tight">{name}</p>
-            {second ? <p className="mt-0.5 font-zh text-sm text-ink-soft">{second}</p> : null}
+            <p className="font-display text-[1.02rem] leading-tight" lang={shown.lang}>
+              {name}
+            </p>
+            {shown.secondary ? <p className={`mt-0.5 ${secondaryZh(shown)} text-sm text-ink-soft`}>{shown.secondary}</p> : null}
             {carries}
             <div className="mt-auto flex items-end justify-between gap-2 pt-3">
               <span className="min-w-0">
@@ -480,8 +504,10 @@ function Dish({
           {soldOut || inOrder ? <span className="absolute top-2 right-2">{soldOut ?? inOrder}</span> : null}
         </div>
         <div className="pointer-events-none relative flex flex-1 flex-col p-3">
-          <p className="font-display text-[1.02rem] leading-tight">{name}</p>
-          {second ? <p className="mt-0.5 font-zh text-sm text-ink-soft">{second}</p> : null}
+          <p className="font-display text-[1.02rem] leading-tight" lang={shown.lang}>
+            {name}
+          </p>
+          {shown.secondary ? <p className={`mt-0.5 ${secondaryZh(shown)} text-sm text-ink-soft`}>{shown.secondary}</p> : null}
           {carries}
           <div className="mt-auto flex items-end justify-between gap-2 pt-3">
             <span className="min-w-0">
