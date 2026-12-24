@@ -16,10 +16,15 @@
 //                            so specs on other shops are not affected.
 //   POST /__refunds/settle?id=re_…&status=succeeded   a pending refund made (or failed)
 //   GET  /v1/refunds/re_…    a refund as it is now
+//   GET  /v1/refunds?payment_intent=pi_…   the refunds of one payment
+//   POST /__way?account=acct_…&as=pay_by_bank   that account's payments are made
+//                            this way (Stripe's own names; a card unless said, DAN-244)
 //   POST /__payouts/hold?account=acct_…   that account has payouts on hold
 //   POST /__payouts/ok?account=acct_…     its payouts are on again (the default)
 //
 // Dan's card fee (DAN-41): the Free plan's price with the fee in its metadata.
+// Asked back on a payment that had none, the whole refund is refused, as Stripe
+// does (DAN-207).
 //
 // It takes no card and moves no money. A test that needs a payment to have
 // succeeded sends the cloud Stripe's own notice (payment_intent.succeeded),
@@ -27,7 +32,7 @@
 import http from "node:http";
 
 const port = Number(process.argv[2] ?? process.env.PORT ?? 9130);
-const state = { accounts: 0, intents: [], refunds: [], cancelled: [], refundsAs: "succeeded", refundsAsFor: {}, payoutsHeld: [] };
+const state = { accounts: 0, intents: [], refunds: [], cancelled: [], refundsAs: "succeeded", refundsAsFor: {}, payoutsHeld: [], wayFor: {} };
 const refundBody = (refund) => ({ id: refund.id, status: refund.status, amount: refund.amount, payment_intent: refund.paymentIntent });
 const send = (res, status, body) => {
   res.writeHead(status, { "content-type": "application/json" });
@@ -56,6 +61,11 @@ http
         if (only) state.refundsAsFor[only] = as;
         else state.refundsAs = as;
         return send(res, 200, { refundsAs: as, account: only });
+      }
+      if (path === "/__way") {
+        const asked = new URL(req.url, "http://x").searchParams;
+        state.wayFor[asked.get("account") ?? ""] = asked.get("as") ?? "card";
+        return send(res, 200, { wayFor: state.wayFor });
       }
       if (path === "/__refunds/settle") {
         const asked = new URL(req.url, "http://x").searchParams;
@@ -91,7 +101,10 @@ http
       const intent = path.match(/^\/v1\/payment_intents\/([^/]+)(\/cancel)?$/);
       if (intent) {
         if (intent[2] && req.method === "POST") state.cancelled.push(intent[1]);
-        return send(res, 200, { id: intent[1], client_secret: "x", status: intent[2] ? "canceled" : "requires_payment_method", amount: 0, amount_received: 0, currency: "gbp", metadata: {} });
+        // The charge it made, which says which way it was paid: the cloud asks once a payment succeeds (DAN-244).
+        const way = state.wayFor[req.headers["stripe-account"] ?? ""] ?? "card";
+        const charge = { id: `ch_${intent[1].slice(3)}`, application_fee: null, payment_method_details: { type: way, [way]: {} } };
+        return send(res, 200, { id: intent[1], client_secret: "x", status: intent[2] ? "canceled" : "requires_payment_method", amount: 0, amount_received: 0, currency: "gbp", metadata: {}, latest_charge: intent[2] ? null : charge });
       }
       if (path === "/v1/refunds" && req.method === "POST") {
         // As Stripe does: the same idempotency key is the same refund, never a second one.
@@ -99,6 +112,8 @@ http
         const before = key ? state.refunds.find((refund) => refund.key === key) : null;
         if (before) return send(res, 200, refundBody(before));
         const paid = state.intents.find((entry) => entry.id === form.payment_intent);
+        if (form.refund_application_fee === "true" && !paid?.fee)
+          return send(res, 400, { error: { type: "invalid_request_error", message: `Attempting to refund_application_fee on ${form.payment_intent}, but it has no application fee` } });
         const refund = {
           id: `re_e2e${state.refunds.length + 1}`,
           key,
@@ -110,6 +125,11 @@ http
         };
         state.refunds.push(refund);
         return send(res, 200, refundBody(refund));
+      }
+      // The cloud looks for a refund the owner made by hand, once its own failed (DAN-208).
+      if (path === "/v1/refunds" && req.method === "GET") {
+        const payment = new URL(req.url, "http://x").searchParams.get("payment_intent");
+        return send(res, 200, { data: state.refunds.filter((refund) => refund.paymentIntent === payment).map(refundBody) });
       }
       // The cloud looks again at a refund still pending (DAN-131).
       const looked = path.match(/^\/v1\/refunds\/([^/]+)$/);

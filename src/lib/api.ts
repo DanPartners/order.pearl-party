@@ -1,5 +1,6 @@
 import { ApiError } from "./api-error";
 import { CONSTRAINT_FIELDS, normalizeGroups, type ConstraintGroup } from "./constraints";
+import { readServing, withServed } from "./serving";
 import { placeOf } from "./site";
 import { brandTheme } from "./brand";
 import { normalizeTheme } from "./theme";
@@ -50,7 +51,8 @@ export function graphqlUrl(base: string, shop: string): string {
   return `${base}/graphql?shop=${encodeURIComponent(shop)}`;
 }
 
-type Options = { fetchImpl?: typeof fetch; base?: string | null; shop?: string | null };
+/** `signal`: gives the question up. */
+type Options = { fetchImpl?: typeof fetch; base?: string | null; shop?: string | null; signal?: AbortSignal };
 
 type Body<T> = { data?: T | null; errors?: { message?: string; extensions?: { code?: unknown } & Record<string, unknown> }[] };
 
@@ -71,6 +73,7 @@ export async function call<T>(
       cache: "no-store",
       credentials: "omit",
       referrerPolicy: "no-referrer",
+      signal: options.signal,
     });
   } catch {
     throw new ApiError("unreachable", "The shop could not be reached.");
@@ -87,7 +90,10 @@ export async function call<T>(
     const code = typeof given === "string" ? given : "error";
     throw new ApiError(code, error.message ?? "The shop could not do that.", details);
   }
-  if (!response.ok || !body?.data) throw new ApiError("error", "The shop could not do that.");
+  // Not the shop's words at all: a gateway's page while the cloud starts again, or an answer cut short. Never taken for an
+  // older cloud that does not know a field ("error"), or the page would do without it from then on (DAN-259).
+  if (!body) throw new ApiError("unreachable", "The shop could not be reached.");
+  if (!response.ok || !body.data) throw new ApiError("error", "The shop could not do that.");
   return body.data;
 }
 
@@ -95,7 +101,7 @@ const THEME = "preset typeface custom { paper ink accent chrome }";
 const APPLIED = "id nameEn nameZh kind value amountPence";
 /** What the site asks of an order: with what was chosen for each dish (by id too, so a drink's cup can be drawn as built, DAN-120), and the add-ons on the bill. */
 const ORDER =
-  `number status createdAt customerName notes fulfilment table address deliveryFeePence deliveryBy totalPence clientSecret payBy payment { method status } bankTransfer { accountName sortCode accountNumber reference amountPence } lines { number nameEn nameZh qty unitPricePence totalPence options { choiceId nameEn nameZh pricePence } addons { ${APPLIED} } } courier { status trackingUrl dropoffEta } refund addons { ${APPLIED} }`;
+  `number status createdAt customerName phone detailsOpen notes fulfilment table address deliveryFeePence deliveryBy totalPence clientSecret payBy payment { method status } bankTransfer { accountName sortCode accountNumber reference amountPence } lines { number nameEn nameZh qty unitPricePence totalPence options { choiceId nameEn nameZh pricePence } addons { ${APPLIED} } } courier { status trackingUrl dropoffEta } refund addons { ${APPLIED} }`;
 
 /**
  * Whether the cloud knows what DAN-63 and DAN-66 added: payment per way of
@@ -109,6 +115,10 @@ let current = true;
 let constrained = true;
 /** Whether to send what the customer confirmed group by group: only to a cloud that knows groups. */
 export const knowsConstraints = () => constrained;
+
+/** Whether the cloud takes a key with any order, and so places it once (DAN-257). Found out the same way: it came with when a table pays (DAN-239). */
+let keyed = true;
+export const knowsSendKeys = () => keyed;
 
 /**
  * Whether the cloud knows the estimated wait (DAN-58). Found out when an
@@ -125,14 +135,16 @@ export const noWaits = () => {
 
 /** The promo code on an order, and whether it was a free order (DAN-67). */
 const PROMO = "promo { code kind value amountPence } payment { free }";
+/** Which way it was paid online (DAN-244). The same `payment` again: GraphQL merges them. */
+const PAID_WAY = "payment { onlineWay }";
 
 /**
  * The order fields to ask for, for queries and the live channel alike; with
  * the newer ones unless said otherwise: the estimated wait (DAN-58), whether
- * the shop turned the order down (DAN-131), and its promo code and whether
- * it was free (DAN-67). A cloud that refuses any is asked again without them.
+ * the shop turned the order down (DAN-131), its promo code and whether it was
+ * free (DAN-67), and which way it was paid online (DAN-244). A cloud that refuses any is asked again without them.
  */
-export const orderFields = (withWait = waits) => `${ORDER}${current ? " paidPence" : ""}${withWait ? ` wait { readyBy ahead } rejected ${PROMO}` : ""}`;
+export const orderFields = (withWait = waits) => `${ORDER}${current ? " paidPence squarePayment" : ""}${withWait ? ` wait { readyBy ahead } rejected ${PROMO} ${PAID_WAY}` : ""}`;
 
 /** What one way of ordering takes as payment (DAN-63). */
 const WAY_PAY = "inPerson card bankTransfer";
@@ -154,10 +166,10 @@ const ITEM_PLAIN = "id number categoryId nameEn nameZh descriptionEn pricePence 
  * special here.
  */
 export async function loadShop(options?: Options): Promise<{ shop: Shop; menu: Menu; groups: ConstraintGroup[] }> {
-  const ask = (byWay = false, withGroups = false, withLevels = false, withOpen = false, withBrand = false, withDemo = false, withPromo = false) =>
+  const ask = (byWay = false, withGroups = false, withLevels = false, withOpen = false, withBrand = false, withDemo = false, withPromo = false, withBookings = false, withServing = false, withPaysAtEnd = false) =>
     call<Loaded>(
-      `query Shop {${withGroups ? `\n      constraintGroups { ${CONSTRAINT_FIELDS} }` : ""}
-      shop { ${(byWay ? SHOP_FIELDS_BY_WAY : SHOP_FIELDS).replace("ordering { acceptingOrders", `ordering { acceptingOrders${withOpen ? " open" : ""}${withPromo ? " promoCodes" : ""}`)}${withBrand ? " brand { colour logo }" : ""}${withDemo ? " demo" : ""} }
+      `query Shop {${withGroups ? `\n      constraintGroups { ${CONSTRAINT_FIELDS} }` : ""}${withServing ? `\n      serving { ${SERVING_FIELDS} }` : ""}
+      shop { ${(byWay ? SHOP_FIELDS_BY_WAY : SHOP_FIELDS).replace("ordering { acceptingOrders", `ordering { acceptingOrders${withOpen ? " open" : ""}${withPromo ? " promoCodes" : ""}${withPaysAtEnd ? " tablePaysAtEnd" : ""}`)}${withBrand ? " brand { colour logo }" : ""}${withBookings ? " bookings { offered largestParty daysAhead }" : ""}${withDemo ? " demo" : ""}${withServing ? " squareApplicationId squareLocationId squareEnvironment" : ""} }
       catalog {
         categories { id nameEn nameZh sort }
         items { ${ITEM_PLAIN}${withGroups ? " constraints" : ""} options { id nameEn nameZh kind choices { id nameEn nameZh pricePence allergens${withGroups ? " constraints" : ""} } } }
@@ -169,6 +181,35 @@ export async function loadShop(options?: Options): Promise<{ shop: Shop; menu: M
     );
   const unknownField = (error: unknown) => error instanceof ApiError && error.code === "error";
   let data;
+  try {
+    data = await ask(true, true, true, true, true, true, true, true, true, true);
+    current = true;
+    constrained = true;
+    keyed = true;
+    return shaped(data);
+  } catch (error) {
+    // A cloud from before a table could pay at the end (DAN-239): it pays before the shop starts.
+    if (!unknownField(error)) throw error;
+    keyed = false;
+  }
+  try {
+    data = await ask(true, true, true, true, true, true, true, true, true);
+    current = true;
+    constrained = true;
+    return shaped(data);
+  } catch (error) {
+    // A cloud from before menus by time of day (DAN-166): everything on its menu is served.
+    if (!unknownField(error)) throw error;
+  }
+  try {
+    data = await ask(true, true, true, true, true, true, true, true);
+    current = true;
+    constrained = true;
+    return shaped(data);
+  } catch (error) {
+    // A cloud from before table bookings (DAN-157): Book a table is not offered.
+    if (!unknownField(error)) throw error;
+  }
   try {
     data = await ask(true, true, true, true, true, true, true);
     current = true;
@@ -236,7 +277,7 @@ export async function loadShop(options?: Options): Promise<{ shop: Shop; menu: M
   return shaped(await ask());
 }
 
-type Loaded = { shop: Shop; catalog: Omit<Menu, "addons">; addons?: Menu["addons"]; constraintGroups?: unknown };
+type Loaded = { shop: Shop; catalog: Omit<Menu, "addons" | "serving">; addons?: Menu["addons"]; constraintGroups?: unknown; serving?: unknown };
 
 /** An add-on from a cloud older than levels: on the bill, or on every dish. */
 function withLevel(addon: Omit<Addon, "level" | "targets"> & Partial<Pick<Addon, "level" | "targets">>): Addon {
@@ -244,12 +285,15 @@ function withLevel(addon: Omit<Addon, "level" | "targets"> & Partial<Pick<Addon,
   return { ...addon, level, targets: level === "bill" ? [] : (addon.targets ?? []) };
 }
 
+/** What the cloud is asked about the menus by time of day (DAN-166). */
+const SERVING_FIELDS = "nothing changesAt menus { id nameEn nameZh until } next { at time daysAhead nameEn nameZh }";
+
 /** The answer as the site uses it: the theme and groups read leniently. */
 function shaped(data: Loaded): { shop: Shop; menu: Menu; groups: ConstraintGroup[] } {
   return {
     // The shop's colour paints its pages in Dan's look (DAN-92); a cloud from before has its theme.
     shop: { ...data.shop, demo: data.shop.demo === true, theme: data.shop.brand !== undefined ? brandTheme(data.shop.brand) : normalizeTheme(data.shop.theme) },
-    menu: { ...data.catalog, addons: (data.addons ?? []).map(withLevel) },
+    menu: { ...withServed(data.catalog), addons: (data.addons ?? []).map(withLevel), serving: readServing(data.serving) },
     // A cloud from before groups has the allergens alone, asked on every order.
     groups: normalizeGroups(data.constraintGroups),
   };
@@ -295,6 +339,16 @@ export async function deliveryQuote(
   return data.deliveryQuote;
 }
 
+/** Takes a Square card payment for a waiting order (DAN-98). `sourceId` is the Web Payments SDK token. */
+export async function paySquareOrder(token: string, sourceId: string, options?: Options): Promise<PublicOrder> {
+  const data = await call<{ paySquareOrder: PublicOrder }>(
+    `mutation PaySquare($token: String!, $sourceId: String!) { paySquareOrder(token: $token, sourceId: $sourceId) { ${orderFields()} } }`,
+    { token, sourceId },
+    options,
+  );
+  return data.paySquareOrder;
+}
+
 export async function loadOrder(token: string, options?: Options): Promise<PublicOrder> {
   const ask = (withWait: boolean) => call<{ order: PublicOrder }>(`query Order($token: String!) { order(token: $token) { ${orderFields(withWait)} } }`, { token }, options);
   if (!waits) return (await ask(false)).order;
@@ -316,6 +370,55 @@ export async function loadOrder(token: string, options?: Options): Promise<Publi
  */
 export async function emailBill(token: string, email: string, locale: string, options?: Options): Promise<void> {
   await call<{ emailBill: boolean }>("mutation EmailBill($token: String!, $email: String!, $locale: String) { emailBill(token: $token, email: $email, locale: $locale) }", { token, email, locale }, options);
+}
+
+/**
+ * The customer's name and phone, added or changed after the order went
+ * (RK, 17 Dec 2026, DAN-165): only on an order that could go without them, and
+ * until it is finished. The shop's screens show them at once; a printed ticket
+ * is not printed again. Refused with `invalid`, `not_found`, `not_ready` (a
+ * payment still to go through), `details_fixed` (an order that needed them),
+ * `order_finished` or `rate_limited`.
+ */
+export async function setMyDetails(token: string, customerName: string, phone: string, options?: Options): Promise<PublicOrder> {
+  const data = await call<{ setMyDetails: PublicOrder }>(
+    `mutation MyDetails($token: String!, $customerName: String!, $phone: String!) { setMyDetails(token: $token, customerName: $customerName, phone: $phone) { ${orderFields()} } }`,
+    { token, customerName, phone },
+    options,
+  );
+  return data.setMyDetails;
+}
+
+/**
+ * The cloud's key for notifications (RK, 21 Dec 2026, DAN-187): what a browser
+ * needs to make an address the cloud can tell when the order is ready. Null
+ * where the cloud cannot notify, where it is an older cloud that does not
+ * know the question, and when it cannot be reached: nothing is offered then.
+ */
+export async function pushKey(options?: Options): Promise<string | null> {
+  try {
+    const { pushKey: key } = await call<{ pushKey: string | null }>("query PushKey { pushKey }", {}, options);
+    return key || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Asks the cloud to tell this phone, once, when the order is ready (DAN-187),
+ * by the order's private link: the address the browser made and the two keys
+ * that seal messages for it. Answers the notification's own name. The cloud
+ * keeps the address only until it is sent or the order ends. Refused with
+ * `push_off`, `invalid`, `not_found`, `not_ready` (a payment still to go
+ * through), `already_ready`, `order_finished` or `rate_limited`.
+ */
+export async function notifyMe(token: string, phone: { endpoint: string; p256dh: string; auth: string }, locale: string, options?: Options): Promise<string> {
+  const { notifyMe: tag } = await call<{ notifyMe: string }>(
+    "mutation NotifyMe($token: String!, $endpoint: String!, $p256dh: String!, $auth: String!, $locale: String) { notifyMe(token: $token, endpoint: $endpoint, p256dh: $p256dh, auth: $auth, locale: $locale) }",
+    { token, endpoint: phone.endpoint, p256dh: phone.p256dh, auth: phone.auth, locale },
+    options,
+  );
+  return tag;
 }
 
 /** A private link's code is 32 hex characters. Anything else is not looked up. */

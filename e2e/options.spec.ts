@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
-import { cloudShopOn, cloudShopSkip, itemId, makeCloudShop, owner, type CloudShop } from "./cloud-shop";
+import { payingWith, toCheck, toPay } from "./checkout";
+import { cloudShopOn, cloudShopSkip, itemId, makeCloudShop, owner, standInStripe, type CloudShop } from "./cloud-shop";
 
 /**
  * Item options and add-ons, against a real Dan cloud, each test on a shop of
@@ -10,18 +11,12 @@ import { cloudShopOn, cloudShopSkip, itemId, makeCloudShop, owner, type CloudSho
  */
 test.skip(!cloudShopOn, cloudShopSkip);
 
-/** Presses "Continue" until the checkout is on this step (DAN-76): one section at a time, each the whole page. */
-async function onTo(page: Page, step: string) {
-  const shown = page.getByTestId("checkout-step");
-  for (let pressed = 0; pressed < 8 && (await shown.getAttribute("data-step")) !== step; pressed++) await page.getByTestId("checkout-next").click();
-  await expect(shown).toHaveAttribute("data-step", step);
-}
-
 const SET_ADDONS = "mutation($a: [AddonInput!]!) { updateAddons(addons: $a) { id } }";
 const SET_OPTIONS = "mutation($id: ID!, $p: ItemPatch!) { updateItem(id: $id, patch: $p) { number } }";
 
 /** A fresh shop's menu, with nothing kept from before. */
 async function freshMenu(page: Page, shop: CloudShop) {
+  await standInStripe(page);
   await page.goto(`/${shop.address}`);
   await page.evaluate(() => localStorage.clear());
   await page.reload();
@@ -68,6 +63,8 @@ test("a customer chooses how an item is taken, ticks add-ons, and pays the bill 
   await chooser.getByTestId("choice-cheese").check();
   await expect(chooser.getByTestId("chooser-add-price")).toHaveText("£6.20");
   await chooser.getByTestId("addon-sauce").check();
+  // The extra is in the price too, before it is added (DAN-211, text 30).
+  await expect(chooser.getByTestId("chooser-add-price")).toHaveText("£6.70");
   await chooser.getByRole("button", { name: "Add", exact: true }).click();
   await expect(chooser.getByTestId("chooser-qty")).toHaveText("2");
   await chooser.getByTestId("chooser-add").click();
@@ -105,19 +102,15 @@ test("a customer chooses how an item is taken, ticks add-ons, and pays the bill 
   await expect(page.getByTestId("checkout-total")).toHaveText("£26.56");
   await addons.getByTestId("bill-addon-web").uncheck();
   await expect(page.getByTestId("checkout-total")).toHaveText("£27.82");
-  // The cheese's milk is in the allergen check, which is the next page (DAN-76).
-  await onTo(page, "check-allergens");
+  // The cheese's milk is in the allergen check, on the next step (DAN-218).
+  await toCheck(page);
   await expect(page.getByTestId("allergen-check")).toContainText("Milk");
 
+  // Paid at the counter, so the name and phone are asked for with it (DAN-165). The total is said again where the order is sent.
   const name = `Options ${Date.now()}`;
-  await page.getByTestId("allergen-confirm").check();
-  await onTo(page, "details");
-  await page.getByLabel("Name").fill(name);
-  await page.getByLabel("Phone number").fill(`07700 9${String(Date.now()).slice(-5)}`);
-  // The bill is said again where the order is sent.
-  await onTo(page, "pay");
+  await toPay(page, { payWith: "at_shop", name, phone: `07700 9${String(Date.now()).slice(-5)}` });
   await expect(page.getByTestId("checkout-total")).toHaveText("£27.82");
-  await page.getByTestId("pay-at_shop").check();
+  await expect(payingWith(page, "at_shop")).toHaveCount(1);
   await page.getByTestId("send-order").click();
   // Sent from the bill: stamped, then the order's own page, with the bill printed on it (DAN-101).
   const status = page.getByTestId("order-status");

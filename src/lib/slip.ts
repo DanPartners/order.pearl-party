@@ -11,6 +11,8 @@
  * behind it on a phone, are hidden from the moment the copy is up.
  */
 
+import { keepCups } from "@/cup/copied";
+
 /** What a copy must not carry: names the page's own parts answer to. */
 const NAMES = ["id", "name", "for", "form", "data-testid", "aria-labelledby", "aria-controls", "aria-describedby"];
 
@@ -43,6 +45,7 @@ export function liftSlip(slip: HTMLElement, dim: HTMLElement | null) {
   Object.assign(paper.style, { left: `${box.left}px`, top: `${box.top}px`, width: `${box.width}px`, height: `${box.height}px`, filter: getComputedStyle(slip).filter });
   for (const child of Array.from(slip.children)) paper.append(child.cloneNode(true));
   for (const element of Array.from(paper.querySelectorAll("*"))) for (const name of NAMES) element.removeAttribute(name);
+  keepCups(slip, paper);
   holder.append(paper);
   document.body.append(holder);
   slip.style.visibility = "hidden";

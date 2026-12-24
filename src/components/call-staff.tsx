@@ -20,7 +20,7 @@ const SAID: Record<CallKind, CopyKey> = { ...CHOICE, bill: "callBillShort" };
  * each call then reads "Sent" until staff tap Seen on the floor plan, and
  * "Staff have seen it" for ten minutes after. Nothing to type.
  */
-export function CallStaff({ token }: { token: string }) {
+export function CallStaff({ token, dock = false }: { token: string; dock?: boolean }) {
   const { t } = useI18n();
   const calls = useTableCalls(token);
   const [open, setOpen] = useState(false);
@@ -33,28 +33,34 @@ export function CallStaff({ token }: { token: string }) {
   if (!calls) return null;
   const shown = shownCalls(calls.calls, clock);
   if (calls.callable.length === 0 && shown.length === 0) return null;
-  return (
-    <div className="mb-4 flex flex-wrap items-center gap-x-4 gap-y-2" data-testid="call-staff">
-      {calls.callable.length > 0 ? (
-        <Button variant="line" onClick={() => setOpen(true)} data-testid="call-staff-open">
-          <BellRing aria-hidden className="size-5" />
-          {t("callStaff")}
-        </Button>
+  const button =
+    calls.callable.length > 0 ? (
+      <Button variant="line" onClick={() => setOpen(true)} data-testid="call-staff-open">
+        <BellRing aria-hidden className="size-5" />
+        {t("callStaff")}
+      </Button>
+    ) : null;
+  const status = (
+    <div role="status" aria-live="polite" className="min-w-0">
+      {shown.length > 0 ? (
+        <ul className={`flex flex-wrap gap-x-4 gap-y-1 type-hint ${dock ? "rounded-tile bg-card px-4 py-2.5 shadow-float" : ""}`} data-testid="call-staff-calls">
+          {shown.map((entry) => (
+            <li key={entry.kind} className={`flex items-center gap-1.5 ${entry.seenAt ? "text-ok" : "text-ink"}`} data-testid="call-staff-call" data-kind={entry.kind} data-seen={entry.seenAt ? "true" : "false"}>
+              {entry.seenAt ? <Check aria-hidden className="size-4" /> : <span aria-hidden className="live-dot text-warn" />}
+              <span>
+                {t(SAID[entry.kind])} · {t(entry.seenAt ? "callSeen" : "callSent")}
+              </span>
+            </li>
+          ))}
+        </ul>
       ) : null}
-      <div role="status" aria-live="polite" className="min-w-0">
-        {shown.length > 0 ? (
-          <ul className="flex flex-wrap gap-x-4 gap-y-1 type-hint" data-testid="call-staff-calls">
-            {shown.map((entry) => (
-              <li key={entry.kind} className={`flex items-center gap-1.5 ${entry.seenAt ? "text-ok" : "text-ink"}`} data-testid="call-staff-call" data-kind={entry.kind} data-seen={entry.seenAt ? "true" : "false"}>
-                {entry.seenAt ? <Check aria-hidden className="size-4" /> : <span aria-hidden className="live-dot text-warn" />}
-                <span>
-                  {t(SAID[entry.kind])} · {t(entry.seenAt ? "callSeen" : "callSent")}
-                </span>
-              </li>
-            ))}
-          </ul>
-        ) : null}
-      </div>
+    </div>
+  );
+  return (
+    <div className={dock ? "call-dock" : "mb-4 flex flex-wrap items-center gap-x-4 gap-y-2"} data-testid="call-staff" data-dock={dock ? "bottom" : "inline"}>
+      {dock ? status : null}
+      {button}
+      {dock ? null : status}
       {open ? <CallSheet token={token} callable={calls.callable} calls={calls.calls} onClose={() => setOpen(false)} /> : null}
     </div>
   );
@@ -113,7 +119,7 @@ function CallSheet({ token, callable, calls, onClose }: { token: string; callabl
   return createPortal(
     <div className="fixed inset-0 z-[80]" role="dialog" aria-modal="true" aria-labelledby={titleId} data-leaving={leaving ? "" : undefined} inert={leaving ? true : undefined} data-testid="call-sheet">
       <div className="call-dim absolute inset-0 bg-black/45" onClick={() => setLeaving(true)} />
-      <div className="call-sheet absolute inset-x-0 bottom-0 mx-auto max-w-[30rem] rounded-t-[1.75rem] bg-paper px-4 pt-4 pb-[calc(env(safe-area-inset-bottom)+1.25rem)] shadow-float sm:bottom-6 sm:rounded-[1.75rem]">
+      <div className="call-sheet absolute inset-x-0 bottom-0 mx-auto max-w-[30rem] rounded-t-panel bg-card px-5 pt-5 pb-[calc(env(safe-area-inset-bottom)+1.25rem)] shadow-float sm:bottom-6 sm:rounded-panel">
         <div className="flex items-center justify-between gap-3">
           <h2 id={titleId} className="type-section">
             {t("callStaffTitle")}
@@ -132,7 +138,7 @@ function CallSheet({ token, callable, calls, onClose }: { token: string; callabl
                   key={kind}
                   ref={at === 0 ? first : undefined}
                   type="button"
-                  className="press flex min-h-16 cursor-pointer flex-col items-center justify-center gap-0.5 rounded-2xl border border-rule bg-card px-3 text-center font-display text-[1.0625rem] leading-tight hover:bg-card-tint disabled:cursor-not-allowed disabled:opacity-60"
+                  className="press flex min-h-[4.5rem] cursor-pointer flex-col items-center justify-center gap-0.5 tile px-3 text-center font-display text-[1.0625rem] leading-tight transition-colors duration-150 hover:bg-tint-3 disabled:cursor-not-allowed disabled:bg-tint-1 disabled:text-ink-soft"
                   disabled={busy !== null || sent}
                   onClick={() => void ask(kind)}
                   data-testid="call-choice"
@@ -146,7 +152,7 @@ function CallSheet({ token, callable, calls, onClose }: { token: string; callabl
           </div>
         ) : null}
         {bill ? (
-          <div className="mt-4 border-t border-rule pt-4">
+          <div className="mt-4">
             <Button
               variant="accent"
               className="w-full"

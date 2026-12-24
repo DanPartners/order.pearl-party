@@ -1,4 +1,4 @@
-import type { Ordering } from "./types";
+import type { Ordering, Shop } from "./types";
 
 export type Way = "eat_in" | "collection" | "delivery";
 
@@ -42,24 +42,45 @@ export type PayWay = "card" | "at_shop" | "bank_transfer";
 /**
  * Ways to pay settled when the order is placed, never after collection
  * (RK, 3 Dec 2026, DAN-117): card online, or a bank transfer, which reaches
- * the shop's board only once the shop has the money. What a customer who
- * skipped their details may use.
+ * the shop's board only once the shop has the money. What a collection order
+ * sent without the customer's details may use.
  */
 export const PAID_WHEN_PLACED: readonly PayWay[] = ["card", "bank_transfer"];
 
 /**
- * Whether a customer may skip their details (name and phone, DAN-117): never
- * on a delivery (the driver may need to call), and only where this way of
- * ordering takes a way to pay settled when the order is placed. The cloud
- * refuses anything else (`details_needed`).
+ * Whether an order to pay at the counter waits for its payment before the
+ * shop starts it (DAN-239): every one, but a table's where the owner has
+ * tables pay at the end. A cloud from before that choice: every one.
  */
-export function canSkipDetails(way: Way | null, payWays: readonly PayWay[]): boolean {
-  return way !== null && way !== "delivery" && payWays.some((pay) => PAID_WHEN_PLACED.includes(pay));
+export function paidBeforeStart(ordering: Ordering, way: Way): boolean {
+  return !(way === "eat_in" && ordering.tablePaysAtEnd === true);
 }
 
-/** The ways to pay offered: after a skip, only those settled when the order is placed. */
-export function payWaysOffered(payWays: PayWay[], skipped: boolean): PayWay[] {
-  return skipped ? payWays.filter((pay) => PAID_WHEN_PLACED.includes(pay)) : payWays;
+/**
+ * Whether an order may go without the customer's details (name and phone,
+ * DAN-117), for the way to pay they chose (RK, 17 Dec 2026, DAN-165): always
+ * on a table order, which is brought to the table; on collection only when it
+ * is paid as it is placed, by card or bank transfer; never on a delivery (the
+ * driver may need to call). Such an order goes to the kitchen without them,
+ * and the customer adds them on the order page after (`setMyDetails`). The
+ * cloud refuses anything else sent without them (`details_needed`).
+ */
+export function detailsOptional(way: Way | null, payWith: PayWay | null): boolean {
+  if (way === "eat_in") return true;
+  return way === "collection" && payWith !== null && PAID_WHEN_PLACED.includes(payWith);
+}
+
+/**
+ * What is wrong with a name and phone before they are sent: none, or `name`
+ * (empty) and `phone` (not 7 to 15 digits), as the cloud checks them. Used at
+ * checkout and on the order page, where they are added after (DAN-165).
+ */
+export function detailProblems(name: string, phone: string): ("name" | "phone")[] {
+  const problems: ("name" | "phone")[] = [];
+  if (!name.trim()) problems.push("name");
+  const digits = phone.replace(/\D/g, "").length;
+  if (digits < 7 || digits > 15) problems.push("phone");
+  return problems;
 }
 
 /**
@@ -80,6 +101,21 @@ export function payWaysFor(ordering: Ordering, way: Way): PayWay[] {
   if (takes.inPerson) ways.push("at_shop");
   if (takes.bankTransfer) ways.push("bank_transfer");
   return ways;
+}
+
+/**
+ * Whether the shop's cards go through Stripe, so the checkout shows Stripe's
+ * own ways to pay (DAN-242). A Square shop's go through its Square account
+ * (DAN-98), and a demo's card is pretend, with Stripe never loaded (DAN-110):
+ * both keep Dan's Card choice.
+ */
+export function takesStripe(shop: Pick<Shop, "demo" | "stripePublishableKey" | "squareApplicationId" | "squareLocationId">): boolean {
+  return !shop.demo && Boolean(shop.stripePublishableKey) && !(shop.squareApplicationId && shop.squareLocationId);
+}
+
+/** Whether the shop's cards go through its Square account, so the checkout has Square's own form (DAN-98). Never a demo's. */
+export function takesSquare(shop: Pick<Shop, "demo" | "squareApplicationId" | "squareLocationId">): boolean {
+  return !shop.demo && Boolean(shop.squareApplicationId && shop.squareLocationId);
 }
 
 /**

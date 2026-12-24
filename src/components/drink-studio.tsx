@@ -1,16 +1,18 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CupLive, useCupSwitch } from "@/cup/cup-live";
 import { CupStill } from "@/cup/cup-still";
 import { PICTURE_ASPECT, pictureOver } from "@/cup/frame";
 import type { CupPhoto } from "@/cup/photos";
 import type { ViewName } from "@/cup/scene";
-import { firstChoices, MAX_QTY } from "@/lib/basket";
+import { firstChoices, MAX_QTY, unitWithExtras } from "@/lib/basket";
 import { carried, ownLabels } from "@/lib/constraints";
 import { choiceSwatch, drinkTint, groupAspect, resolveDrinkVisual, type DrinkAspect } from "@/lib/drink-visuals";
-import { amountLabel, formatPence, plusPence, primaryName, secondaryName } from "@/lib/format";
+import { amountLabel, formatPence, plusPence } from "@/lib/format";
+import { closed, opened as backCloses } from "@/lib/history-back";
 import { ALLERGEN_KEY, useI18n } from "@/lib/i18n";
+import { refs, secondaryZh, useMenuNames } from "@/lib/menu-languages";
 import { useLocal } from "@/lib/storage";
 import { ALLERGENS, type Addon, type Menu, type MenuItem } from "@/lib/types";
 import { prefersStill } from "@/lib/use-media";
@@ -18,7 +20,7 @@ import { useConstraintGroups } from "@/lib/use-shop";
 import { Roll } from "@/stageshow/kit/motion/Roll";
 import { useReducedMotion } from "@/stageshow/kit/reduced-motion";
 import { CupSwitch } from "./cup-switch";
-import { Button, CloseIcon, IconButton, MinusIcon, Notice, PlusIcon } from "./ui";
+import { Button, CloseIcon, MinusIcon, Notice, PlusIcon, QtyButton } from "./ui";
 
 /** Where the cup is looked at from while a part of it is being chosen. */
 const VIEW_OF: Record<DrinkAspect, ViewName> = { size: "whole", sugar: "sugar", ice: "ice", toppings: "toppings" };
@@ -58,11 +60,13 @@ const fromNow = (ms: number) => Date.now() + ms;
  * Opened from a card on the menu (`from`), the card's cup travels to the
  * stage as the paper comes up, and the live cup takes over where it lands.
  *
- * What it asks and answers is the item sheet's (`DishChooser`): one of each
- * "choose one" group, any of each "choose any" group, the shop's extras, how
- * many. Each choice says what it adds to the price and the allergens it
- * brings before it is chosen; the allergens of the drink as built are said
- * by the button, where the price is.
+ * What it asks and answers is the item sheet's (`DishChooser`), and so is how
+ * it looks: one of each "choose one" group, any of each "choose any" group,
+ * the shop's extras, how many. Each choice says what it adds to the price and
+ * the allergens it brings before it is chosen; the allergens of the drink as
+ * built are said by the button, where the price is. That price has the extras
+ * in it, and is left out where one of them is a percentage; the phone's Back
+ * closes the studio, and the customer stays on the menu (DAN-211, text 30).
  */
 export function DrinkStudio({
   item,
@@ -120,30 +124,56 @@ export function DrinkStudio({
   const groups = useMemo(() => item.options ?? [], [item.options]);
   const [active, setActive] = useState<string | null>(() => groups[0]?.id ?? (dishAddons.length ? EXTRAS : null));
 
-  const name = primaryName(item.nameEn, item.nameZh, locale);
-  const second = secondaryName(item.nameEn, item.nameZh, locale);
+  // In the language the guest reads (DAN-137), where the shop published one.
+  const named = useMenuNames();
+  const shown = named(item.nameEn, item.nameZh, refs.item(item.id));
+  const name = shown.primary;
   const look = useMemo(() => resolveDrinkVisual(item, options), [item, options]);
   const switchable = useCupSwitch(look);
   const aspects = useMemo(() => new Map(groups.map((group) => [group.id, groupAspect(item, group)])), [item, groups]);
   const parts = (menu?.items ?? []).filter((entry) => item.includes.some((include) => include.number === entry.number));
-  const unit = item.pricePence + groups.flatMap((group) => group.choices).reduce((sum, choice) => sum + (options.includes(choice.id) ? choice.pricePence : 0), 0);
-
   // The allergens of the drink as built: its own, and those its choices bring.
   const chosen = groups.flatMap((group) => group.choices).filter((choice) => options.includes(choice.id));
   const allergens = ALLERGENS.filter((allergen) => item.allergens.includes(allergen) || chosen.some((choice) => choice.allergens.includes(allergen)));
+  // With its extras, as the bill will have it. None where one of them is a percentage.
+  const unit = unitWithExtras(chosen.reduce((sum, choice) => sum + choice.pricePence, item.pricePence), dishAddons, addons);
 
   const several = (names: string[]) => (names.length === 0 ? t("studioNone") : names.length === 1 ? names[0] : t("studioChosen").replace("{n}", String(names.length)));
   const steps: Step[] = groups.map((group) => ({
     id: group.id,
-    name: primaryName(group.nameEn, group.nameZh, locale),
+    name: named(group.nameEn, group.nameZh, refs.option(item.id, group.id)).primary,
     aspect: aspects.get(group.id) ?? null,
-    value: several(group.choices.filter((choice) => options.includes(choice.id)).map((choice) => primaryName(choice.nameEn, choice.nameZh, locale))),
+    value: several(group.choices.filter((choice) => options.includes(choice.id)).map((choice) => named(choice.nameEn, choice.nameZh, refs.choice(item.id, group.id, choice.id)).primary)),
   }));
   if (dishAddons.length > 0) {
     const taken = dishAddons.filter((addon) => addon.required || addons.includes(addon.id));
-    steps.push({ id: EXTRAS, name: t("addOns"), aspect: null, value: several(taken.map((addon) => primaryName(addon.nameEn, addon.nameZh, locale))) });
+    steps.push({ id: EXTRAS, name: t("addOns"), aspect: null, value: several(taken.map((addon) => named(addon.nameEn, addon.nameZh, refs.addon(addon.id)).primary)) });
   }
   const stepIds = steps.map((step) => step.id).join(" ");
+
+  /** Closes the studio the way it came: the paper sinks away, and then the dialog closes, which tells the menu. */
+  const leave = useCallback(() => {
+    const el = dialog.current;
+    if (!el || !el.open || el.dataset.closing) return;
+    if (prefersStill()) return el.close();
+    el.dataset.closing = "true";
+    // A cup still on its way, or standing in, goes: what leaves with the paper is the stage's own.
+    setFlight("none");
+    let timer = 0;
+    const done = () => {
+      window.clearTimeout(timer);
+      el.removeEventListener("animationend", ended);
+      if (el.open) el.close();
+    };
+    const ended = (event: AnimationEvent) => {
+      if (event.target === paper.current) done();
+    };
+    el.addEventListener("animationend", ended);
+    // Should the animation not run, it still closes.
+    timer = window.setTimeout(done, 400);
+  }, []);
+  // The phone's Back closes it, as its button does (DAN-211, text 30).
+  useEffect(() => backCloses("dish", leave), [leave]);
 
   useEffect(() => {
     const el = dialog.current;
@@ -251,28 +281,6 @@ export function DrinkStudio({
     return () => resized.disconnect();
   }, [active, locale, options, addons]);
 
-  /** Closes the studio the way it came: the paper sinks away, and then the dialog closes, which tells the menu. */
-  const leave = () => {
-    const el = dialog.current;
-    if (!el || !el.open || el.dataset.closing) return;
-    if (prefersStill()) return el.close();
-    el.dataset.closing = "true";
-    // A cup still on its way, or standing in, goes: what leaves with the paper is the stage's own.
-    setFlight("none");
-    let timer = 0;
-    const done = () => {
-      window.clearTimeout(timer);
-      el.removeEventListener("animationend", ended);
-      if (el.open) el.close();
-    };
-    const ended = (event: AnimationEvent) => {
-      if (event.target === paper.current) done();
-    };
-    el.addEventListener("animationend", ended);
-    // Should the animation not run, it still closes.
-    timer = window.setTimeout(done, 400);
-  };
-
   /** Looks closely at a part of the cup for a moment. With reduced motion the cup is always seen whole. */
   const attend = (aspect: DrinkAspect | null) => {
     window.clearTimeout(home.current);
@@ -306,14 +314,17 @@ export function DrinkStudio({
     attend(step.aspect);
   };
 
-  const choice = "flex min-h-14 cursor-pointer items-center gap-3 rounded-2xl border border-rule bg-card px-3.5 py-2.5 transition-colors duration-150 has-checked:border-accent has-checked:bg-accent-tint has-disabled:cursor-default";
+  const choice = "choice flex min-h-[3.25rem] items-center gap-3 px-3.5 py-2";
 
   return (
     <dialog
       ref={dialog}
       className="studio"
       aria-label={`${item.number} ${name}`}
-      onClose={onClose}
+      onClose={() => {
+        closed("dish");
+        onClose();
+      }}
       onCancel={(event) => {
         // Escape, or the phone's back gesture: the same way out as the close button.
         event.preventDefault();
@@ -361,10 +372,12 @@ export function DrinkStudio({
         <div className="studio__stage">
           {/* Its number and name: one short row on a phone, so the cup has the room; set large on a wider screen. */}
           <header className="studio__title">
-            <span className="studio__number rounded-full bg-card px-2.5 py-0.5 font-display text-sm text-accent-ink">{item.number}</span>
+            <span className="studio__number grid h-8 min-w-8 place-items-center rounded-small bg-card px-2.5 font-display text-base tabular-nums text-accent-ink">{item.number}</span>
             <div className="min-w-0">
-              <h2 className="studio__name font-display">{name}</h2>
-              {second ? <p className="studio__second font-zh text-ink-soft">{second}</p> : null}
+              <h2 className="studio__name font-display" lang={shown.lang}>
+                {name}
+              </h2>
+              {shown.secondary ? <p className={`studio__second ${secondaryZh(shown)} text-ink-soft`}>{shown.secondary}</p> : null}
             </div>
           </header>
           <CupLive
@@ -384,14 +397,14 @@ export function DrinkStudio({
           {steps.length > 0 ? (
             <nav className="studio__strip" aria-label={t("studioRecipe")} data-testid="studio-recipe">
               <div ref={row} className="studio__cells no-scrollbar relative flex gap-1 overflow-x-auto">
-                {pill ? <span aria-hidden className="tab-pill absolute top-0 left-0 h-full rounded-2xl bg-accent-tint" style={{ width: pill.width, transform: `translateX(${pill.x}px)` }} /> : null}
+                {pill ? <span aria-hidden className="tab-pill absolute top-0 left-0 h-full rounded-tile bg-accent-tint" style={{ width: pill.width, transform: `translateX(${pill.x}px)` }} /> : null}
                 {steps.map((step) => (
                   <button
                     key={step.id}
                     type="button"
                     data-step={step.id}
                     aria-current={step.id === active ? "step" : undefined}
-                    className="press relative z-10 min-w-[5.25rem] shrink-0 cursor-pointer rounded-2xl px-3.5 py-2 text-left"
+                    className="press relative z-10 min-w-[5.25rem] shrink-0 cursor-pointer rounded-tile px-3.5 py-2 text-left"
                     onClick={() => go(step)}
                   >
                     <span className={`block type-label transition-colors duration-200 ${step.id === active ? "text-accent-ink" : "text-ink-soft"}`}>{step.name}</span>
@@ -410,91 +423,102 @@ export function DrinkStudio({
                 {item.descriptionEn ? <p className="type-lede text-ink-soft">{item.descriptionEn}</p> : null}
                 {parts.length ? (
                   <p className="mt-2 type-hint text-ink-soft">
-                    {t("setIncludes")}: {parts.map((part) => primaryName(part.nameEn, part.nameZh, locale)).join(", ")}
+                    {t("setIncludes")}: {parts.map((part) => named(part.nameEn, part.nameZh, refs.item(part.id)).primary).join(", ")}
                   </p>
                 ) : null}
                 {ownLabels(carried(item), constraintGroups, locale).map((group) => (
-                  <p key={group.id} className="mt-2 text-xs tracking-wide text-accent-ink uppercase">
+                  <p key={group.id} className="mt-2 type-hint font-medium text-accent-ink">
                     {group.name}: {group.names.join(" · ")}
                   </p>
                 ))}
               </div>
             ) : null}
 
-            {groups.map((group) => (
-              <fieldset key={group.id} className="studio__step" data-step-of={group.id} data-testid={`group-${group.id}`} disabled={!canAdd}>
-                <legend className="flex w-full items-baseline justify-between gap-2">
-                  <span className="type-sub">
-                    {primaryName(group.nameEn, group.nameZh, locale)}
-                    {secondaryName(group.nameEn, group.nameZh, locale) ? <span className="ml-2 font-zh text-sm font-normal text-ink-soft">{secondaryName(group.nameEn, group.nameZh, locale)}</span> : null}
-                  </span>
-                  <span className="rounded-full bg-paper-deep/70 px-2 py-0.5 type-label text-ink-soft">{t(group.kind === "one" ? "chooseOne" : "chooseAny")}</span>
-                </legend>
-                {/* Side by side where they fit, one to a row on a narrow phone. */}
-                <div className="mt-2 grid grid-cols-[repeat(auto-fit,minmax(min(100%,10rem),1fr))] gap-2">
-                  {group.choices.map((option) => {
-                    const swatch = choiceSwatch(item, option);
-                    return (
-                      <label key={option.id} className={choice}>
-                        <input
-                          type={group.kind === "one" ? "radio" : "checkbox"}
-                          name={`${item.id}-${group.id}`}
-                          className="size-5 shrink-0"
-                          checked={options.includes(option.id)}
-                          onChange={() => pick(group.id, option.id, group.kind === "one")}
-                          data-testid={`choice-${option.id}`}
-                        />
-                        <span className="min-w-0 flex-1 leading-tight">
-                          <span className="block font-medium">{primaryName(option.nameEn, option.nameZh, locale)}</span>
-                          {secondaryName(option.nameEn, option.nameZh, locale) ? <span className="block font-zh type-hint text-ink-soft">{secondaryName(option.nameEn, option.nameZh, locale)}</span> : null}
-                          {/* Said before it is chosen: a choice can bring an allergen the drink does not have. */}
-                          {option.allergens.length > 0 ? (
-                            <span className="mt-0.5 block text-xs tracking-wide text-ink-soft uppercase" data-testid={`choice-allergens-${option.id}`}>
-                              {t("allergens")}: {option.allergens.map((allergen) => t(ALLERGEN_KEY[allergen])).join(" · ")}
+            {groups.map((group) => {
+              const groupName = named(group.nameEn, group.nameZh, refs.option(item.id, group.id));
+              // The colour each puts in the cup. Before its words, it needs a little more room.
+              const swatches = group.choices.map((option) => choiceSwatch(item, option));
+              return (
+                <fieldset key={group.id} className="studio__step" data-step-of={group.id} data-testid={`group-${group.id}`} disabled={!canAdd}>
+                  <legend className="flex w-full items-baseline justify-between gap-2">
+                    <span className="type-sub">
+                      <span lang={groupName.lang}>{groupName.primary}</span>
+                      {groupName.secondary ? <span className={`ml-2 ${secondaryZh(groupName)} text-sm font-normal text-ink-soft`}>{groupName.secondary}</span> : null}
+                    </span>
+                    <span className="shrink-0 type-hint text-ink-soft">{t(group.kind === "one" ? "chooseOne" : "chooseAny")}</span>
+                  </legend>
+                  {/* Side by side where they fit, one to a row on a narrow phone. */}
+                  <div className={`mt-2 grid choice-track gap-1 ${swatches.some(Boolean) ? "grid-cols-[repeat(auto-fit,minmax(min(100%,10rem),1fr))]" : "grid-cols-[repeat(auto-fit,minmax(min(100%,8.5rem),1fr))]"}`}>
+                    {group.choices.map((option, index) => {
+                      const optionName = named(option.nameEn, option.nameZh, refs.choice(item.id, group.id, option.id));
+                      const swatch = swatches[index];
+                      return (
+                        <label key={option.id} className={choice}>
+                          {swatch ? <span aria-hidden className="size-4 shrink-0 rounded-full ring-1 ring-ink/15" style={{ backgroundColor: swatch }} /> : null}
+                          <span className={`min-w-0 flex-1 leading-tight ${group.kind === "one" && group.choices.length < 4 && !swatch ? "text-center" : ""}`}>
+                            <span className="block font-medium" lang={optionName.lang}>
+                              {optionName.primary}
                             </span>
-                          ) : null}
-                          {ownLabels(carried(option), constraintGroups, locale).map((carriedGroup) => (
-                            <span key={carriedGroup.id} className="mt-0.5 block text-xs tracking-wide text-accent-ink uppercase" data-testid={`choice-constraints-${option.id}`}>
-                              {carriedGroup.name}: {carriedGroup.names.join(" · ")}
-                            </span>
-                          ))}
-                          {/* What it adds, under its name, so two side by side never squeeze it. */}
-                          {option.pricePence !== 0 ? <span className="mt-0.5 block font-display text-sm text-accent-ink">{plusPence(option.pricePence)}</span> : null}
-                        </span>
-                        {/* The colour it puts in the cup. */}
-                        {swatch ? <span aria-hidden className="size-4 shrink-0 rounded-full ring-1 ring-ink/15" style={{ backgroundColor: swatch }} /> : null}
-                      </label>
-                    );
-                  })}
-                </div>
-              </fieldset>
-            ))}
+                            {optionName.secondary ? <span className={`block ${secondaryZh(optionName)} type-hint text-ink-soft`}>{optionName.secondary}</span> : null}
+                            {/* Said before it is chosen: a choice can bring an allergen the drink does not have. */}
+                            {option.allergens.length > 0 ? (
+                              <span className="mt-0.5 block text-[0.8125rem] leading-snug text-ink-soft" data-testid={`choice-allergens-${option.id}`}>
+                                {t("allergens")}: {option.allergens.map((allergen) => t(ALLERGEN_KEY[allergen])).join(" · ")}
+                              </span>
+                            ) : null}
+                            {ownLabels(carried(option), constraintGroups, locale).map((carriedGroup) => (
+                              <span key={carriedGroup.id} className="mt-0.5 block text-[0.8125rem] leading-snug font-medium text-accent-ink" data-testid={`choice-constraints-${option.id}`}>
+                                {carriedGroup.name}: {carriedGroup.names.join(" · ")}
+                              </span>
+                            ))}
+                            {/* What it adds, under its name, so two side by side never squeeze it. */}
+                            {option.pricePence !== 0 ? <span className="mt-0.5 block font-display text-[0.9375rem]">{plusPence(option.pricePence)}</span> : null}
+                          </span>
+                          <input
+                            type={group.kind === "one" ? "radio" : "checkbox"}
+                            name={`${item.id}-${group.id}`}
+                            className={group.kind === "one" ? "choice-whole" : undefined}
+                            checked={options.includes(option.id)}
+                            onChange={() => pick(group.id, option.id, group.kind === "one")}
+                            data-testid={`choice-${option.id}`}
+                          />
+                        </label>
+                      );
+                    })}
+                  </div>
+                </fieldset>
+              );
+            })}
 
             {dishAddons.length > 0 ? (
               <fieldset className="studio__step" data-step-of={EXTRAS} data-testid="chooser-addons" disabled={!canAdd}>
                 <legend className="type-sub">{t("addOns")}</legend>
-                <div className="mt-2 grid gap-2">
-                  {dishAddons.map((addon) => (
-                    <label key={addon.id} className={choice}>
-                      <input
-                        type="checkbox"
-                        className="size-5 shrink-0"
-                        checked={addon.required || addons.includes(addon.id)}
-                        disabled={addon.required}
-                        onChange={() => {
-                          touched(EXTRAS);
-                          setAddons(addons.includes(addon.id) ? addons.filter((id) => id !== addon.id) : [...addons, addon.id]);
-                        }}
-                        data-testid={`addon-${addon.id}`}
-                      />
-                      <span className="min-w-0 flex-1 leading-tight">
-                        <span className="block font-medium">{primaryName(addon.nameEn, addon.nameZh, locale)}</span>
-                        {secondaryName(addon.nameEn, addon.nameZh, locale) ? <span className="block font-zh type-hint text-ink-soft">{secondaryName(addon.nameEn, addon.nameZh, locale)}</span> : null}
-                        {addon.required ? <span className="block type-hint text-ink-soft">{t("included")}</span> : null}
-                      </span>
-                      <span className="shrink-0 font-display text-sm text-ink-soft">{amountLabel(addon)}</span>
-                    </label>
-                  ))}
+                <div className="mt-2 grid choice-track gap-1">
+                  {dishAddons.map((addon) => {
+                    const addonName = named(addon.nameEn, addon.nameZh, refs.addon(addon.id));
+                    return (
+                      <label key={addon.id} className={choice}>
+                        <span className="min-w-0 flex-1 leading-tight">
+                          <span className="block font-medium" lang={addonName.lang}>
+                            {addonName.primary}
+                          </span>
+                          {addonName.secondary ? <span className={`block ${secondaryZh(addonName)} type-hint text-ink-soft`}>{addonName.secondary}</span> : null}
+                          {addon.required ? <span className="block type-hint text-ink-soft">{t("included")}</span> : null}
+                        </span>
+                        <span className="shrink-0 font-display text-[0.9375rem]">{amountLabel(addon)}</span>
+                        <input
+                          type="checkbox"
+                          checked={addon.required || addons.includes(addon.id)}
+                          disabled={addon.required}
+                          onChange={() => {
+                            touched(EXTRAS);
+                            setAddons(addons.includes(addon.id) ? addons.filter((id) => id !== addon.id) : [...addons, addon.id]);
+                          }}
+                          data-testid={`addon-${addon.id}`}
+                        />
+                      </label>
+                    );
+                  })}
                 </div>
               </fieldset>
             ) : null}
@@ -515,24 +539,26 @@ export function DrinkStudio({
             </p>
             {canAdd ? (
               <div className="flex items-center gap-3">
-                <span className="flex items-center gap-1 rounded-full border border-rule bg-card p-1">
-                  <IconButton label={t("remove")} className="size-10 border-0 bg-paper-deep/60" disabled={qty <= 1} onClick={() => setQty(Math.max(1, qty - 1))}>
+                <span className="flex items-center gap-1.5">
+                  <QtyButton label={t("remove")} disabled={qty <= 1} onClick={() => setQty(Math.max(1, qty - 1))}>
                     <MinusIcon />
-                  </IconButton>
+                  </QtyButton>
                   <span className="w-8 text-center font-display text-xl tabular-nums" aria-live="polite" data-testid="chooser-qty">
                     {qty}
                   </span>
-                  <IconButton label={t("add")} disabled={qty >= MAX_QTY} className="size-10 border-0 bg-paper-deep/60" onClick={() => setQty(Math.min(MAX_QTY, qty + 1))}>
+                  <QtyButton label={t("add")} tone="accent" disabled={qty >= MAX_QTY} onClick={() => setQty(Math.min(MAX_QTY, qty + 1))}>
                     <PlusIcon />
-                  </IconButton>
+                  </QtyButton>
                 </span>
-                <Button type="submit" variant="accent" className="min-h-14 min-w-0 flex-1 justify-between px-5 text-base whitespace-nowrap" data-testid="chooser-add">
+                <Button type="submit" variant="accent" className={`min-w-0 flex-1 text-base whitespace-nowrap ${unit === null ? "" : "justify-between"}`} data-testid="chooser-add">
                   {/* On a narrow phone the short word, so the price is never cut off. */}
                   <span className="min-[360px]:hidden">{t("add")}</span>
                   <span className="hidden min-[360px]:inline">{t("addToOrder")}</span>
-                  <span className="tabular-nums" data-testid="chooser-add-price">
-                    {opened ? <Roll>{formatPence(unit * qty)}</Roll> : formatPence(unit * qty)}
-                  </span>
+                  {unit === null ? null : (
+                    <span className="tabular-nums" data-testid="chooser-add-price">
+                      {opened ? <Roll>{formatPence(unit * qty)}</Roll> : formatPence(unit * qty)}
+                    </span>
+                  )}
                 </Button>
               </div>
             ) : (

@@ -37,6 +37,10 @@ export type Shop = {
   stripePublishableKey: string | null;
   /** With Stripe Connect, the shop's own Stripe account. */
   stripeAccount?: string | null;
+  /** For Square's Web Payments SDK, when the shop takes cards on Square (DAN-98). */
+  squareApplicationId?: string | null;
+  squareLocationId?: string | null;
+  squareEnvironment?: string | null;
   /** A customer can have their bill emailed (DAN-66). Missing from an older cloud: no. */
   emailBills?: boolean;
   /** The shop's colour and logo (DAN-92). Missing from an older cloud: its theme is used. */
@@ -47,6 +51,8 @@ export type Shop = {
    * hours. Missing from an older cloud: no.
    */
   demo?: boolean;
+  /** Book a table (DAN-157): offered or not, and its choices. Missing from an older cloud: not offered. */
+  bookings?: { offered: boolean; largestParty: number; daysAhead: number };
 };
 
 /** What the owner switched on, and could work. */
@@ -72,6 +78,12 @@ export type Ordering = {
   deliveryFreeOverPence?: number | null;
   /** The shop has a promo code customers could use today (DAN-67): checkout shows the code field. Left out by a cloud from before. */
   promoCodes?: boolean;
+  /**
+   * When a table that pays at the counter pays (DAN-239): true, before the
+   * guests leave; false, before the shop starts. Left out by a cloud from
+   * before: before the shop starts.
+   */
+  tablePaysAtEnd?: boolean;
   /**
    * The payments of each way of ordering (DAN-63): a table may pay
    * afterwards while collection pays first. A cloud from before sends none:
@@ -189,11 +201,55 @@ export type MenuItem = {
   photo?: string | null;
   /** The dish's options, in the order they are asked. Missing or empty for most dishes. */
   options?: OptionGroup[];
+  /**
+   * Not served at this time of day (DAN-166): its category is not on the
+   * menu now. The cloud still sends it when a set meal that is served has
+   * it, so the set can show what is in it; it cannot be ordered by itself.
+   */
+  notServed?: boolean;
 };
 
-export type Menu = { categories: Category[]; items: MenuItem[]; /** The shop's add-ons for online orders. Empty for most shops. */ addons: Addon[] };
+/** A menu by time of day that is being served now (DAN-166). */
+export type ServingMenu = {
+  id: string;
+  nameEn: string;
+  nameZh: string;
+  /** When it stops, "HH:MM" in UK time ("24:00" for the end of the day). Null for one served round the clock. */
+  until: string | null;
+};
+
+/** When ordering starts again, while nothing is being served (DAN-166). */
+export type ServingNext = {
+  /** The moment (RFC 3339). */
+  at: string;
+  /** "HH:MM" in UK time. */
+  time: string;
+  /** 0 for today in UK time, 1 for tomorrow. */
+  daysAhead: number;
+  nameEn: string;
+  nameZh: string;
+};
+
+/**
+ * What a shop with menus by time of day is serving now (DAN-166): the menus
+ * on, when what is served next changes (the menu is read again then), and,
+ * when the hours leave nothing to order, when ordering starts again.
+ */
+export type Serving = { menus: ServingMenu[]; changesAt: string | null; nothing: boolean; next: ServingNext | null };
+
+export type Menu = {
+  categories: Category[];
+  items: MenuItem[];
+  /** The shop's add-ons for online orders. Empty for most shops. */
+  addons: Addon[];
+  /** Menus by time of day (DAN-166). Null for a shop without them, or a cloud from before them. */
+  serving?: Serving | null;
+};
 
 export type PayWith = "card" | "at_shop" | "bank_transfer";
+
+/** A card (Apple Pay and Google Pay too), the customer's bank app, Stripe's Link, or another way (DAN-244). */
+export type OnlineWay = "card" | "pay_by_bank" | "link" | "other";
 
 export type OrderStatus = "awaiting_payment" | "new" | "preparing" | "ready" | "completed" | "expired" | "rejected" | "cancelled";
 
@@ -202,6 +258,13 @@ export type PublicOrder = {
   status: OrderStatus;
   createdAt: string;
   customerName: string;
+  /** The customer's phone: the order's own private link only shows it to whoever has the link. */
+  phone: string;
+  /**
+   * Whether the customer can still add or change their name and phone here
+   * (DAN-165): an order that could go without them, until it is finished.
+   */
+  detailsOpen: boolean;
   notes: string;
   fulfilment: "collection" | "eat_in" | "delivery";
   table: string | null;
@@ -216,11 +279,17 @@ export type PublicOrder = {
   totalPence: number;
   /** The promo code used (DAN-67), with what it took off. Already in the total. Missing from an older cloud. */
   promo?: AppliedPromo | null;
-  /** `free`: a promo code took the bill to £0 (DAN-67), so there was nothing to pay. */
-  payment: { method: PayWith; status: "due" | "paid"; free?: boolean };
-  /** What was taken, for an order paid online by card (DAN-66). Missing from an older cloud. */
+  /**
+   * `free`: a promo code took the bill to £0 (DAN-67), so there was nothing to pay.
+   * `onlineWay`: which way it was paid online (DAN-244), where the method is `card` for all of
+   * them. Missing or null for an order from before it was kept, which was by card.
+   */
+  payment: { method: PayWith; status: "due" | "paid"; free?: boolean; onlineWay?: OnlineWay | null };
+  /** What was taken, for an order paid online (DAN-66). Missing from an older cloud. */
   paidPence?: number | null;
   clientSecret: string | null;
+  /** True while a Square card payment is waiting (DAN-98). Missing from an older cloud. */
+  squarePayment?: boolean;
   payBy: string | null;
   /** The Uber courier bringing it, once booked. */
   courier?: { status: string; trackingUrl: string; dropoffEta: string } | null;
@@ -261,16 +330,18 @@ export type PlaceOrderInput = {
   allergensConfirmed: boolean;
   /** The groups of constraints the customer ticked, by id (DAN-69). Left out for a cloud from before them. */
   confirmed?: string[];
-  /** Always null from this site: a table is named by its token (DAN-130). A demo shop takes a typed one. */
+  /** Always null from this site: a table is named by its token (DAN-130). No shop takes a typed one, a demo shop included. */
   table: string | null;
   /** The phone's token from joining a table (DAN-130): the order is brought to that table. */
   tableToken?: string;
   /**
    * Sends the table's shared cart as the order (DAN-136), with `tableToken`
-   * and no `lines`: the cart's version as this phone saw it, and a key of
-   * this phone's own for the send, so a second tap makes no second order.
+   * and no `lines`: the cart's version as this phone saw it, and the send's
+   * key (`send-key.ts`), so a second tap makes no second order.
    */
   tableCart?: { version: number; sendKey: string };
+  /** The same for this phone's own order (DAN-257). Left out for a cloud from before. */
+  sendKey?: string;
   /** Without a table: collection (the default) or delivery, with the address. */
   fulfilment?: "collection" | "delivery";
   address?: string;

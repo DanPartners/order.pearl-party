@@ -1,35 +1,73 @@
 "use client";
 
-import { Info } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { photoUrl } from "@/lib/api";
+import { Info, Menu as MenuIcon, Search } from "lucide-react";
+import Link from "next/link";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CupPicture } from "@/cup/cup-picture";
 import { photoOf } from "@/cup/photos";
-import { countOf, extrasFor, firstChoices, MAX_QTY, plain } from "@/lib/basket";
+import { photoUrl } from "@/lib/api";
+import { countOf, extrasFor, firstChoices, leastPrice, listsAllergens, MAX_QTY, plain, plainLineOf } from "@/lib/basket";
+import { landingY } from "@/lib/hide-bar";
 import { carried, ownLabels } from "@/lib/constraints";
 import { drinkTint, isDrinkBuilderItem, resolveDrinkVisual } from "@/lib/drink-visuals";
 import { formatPence, primaryName, secondaryName } from "@/lib/format";
-import { useI18n } from "@/lib/i18n";
+import { closed, opened, watchBack } from "@/lib/history-back";
+import { useI18n, type CopyKey } from "@/lib/i18n";
 import { refs, secondaryZh, useMenuNames, useMenuReading } from "@/lib/menu-languages";
-import { offerFor } from "@/lib/ordering";
+import { offerFor, type Way } from "@/lib/ordering";
+import { nothingServedNow, servingLine, startsAgain } from "@/lib/serving";
+import { useSitting } from "@/lib/sitting";
+import { menuSlices, orderingAtTable, tableLine } from "@/lib/table-menu";
 import { useConstraintGroups } from "@/lib/use-shop";
 import { useMedia, prefersStill } from "@/lib/use-media";
 import { useSeat } from "@/lib/table";
 import { useOrderBasket } from "@/lib/use-order-basket";
-import type { Addon, Category, Menu, MenuItem, Shop } from "@/lib/types";
+import { useSitePath } from "@/lib/use-site-path";
+import type { Addon, Category, Menu, MenuItem, Serving, ServingNext, Shop } from "@/lib/types";
 import { BillSheet, useBillOpen } from "./bill-sheet";
+import { CallStaff } from "./call-staff";
 import { DishChooser } from "./dish-chooser";
 import { DrinkStudio, type CupFrom } from "./drink-studio";
 import { Figure } from "./rolling";
 import { ShopFrame } from "./shop-frame";
 import { TableSentNote } from "./table-cart";
-import { PlusIcon } from "./ui";
+import { TakenOffNote } from "./taken-off-note";
+import { CloseIcon, IconButton, MinusIcon, PlusIcon, QtyButton, TickIcon } from "./ui";
 import { YourOrder } from "./your-order";
 
 /** The bill beside the menu, on a screen wide enough for both. */
 const WIDE = "(min-width: 64rem)";
 /** How far down the screen a section's top must be to count as the one in view: under the shop's bar and the tabs. */
-const UNDER_BARS = 150;
+function underBars(): number {
+  // 0px while the bar is hidden on a phone: that is a height, not a missing one.
+  const read = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--site-bar"));
+  const tabs = document.querySelector<HTMLElement>(".menu-tabs")?.offsetHeight ?? 60;
+  return (Number.isNaN(read) ? 72 : read) + tabs + 24;
+}
+
+/** Bring a category to just under the bars. */
+function jumpToCategory(id: string) {
+  bringUnderBars(document.getElementById(`category-${id}`));
+}
+
+/** Bring a part of the menu to just under the bars, as they will stand once the page has moved (DAN-180). */
+function bringUnderBars(part: Element | null) {
+  if (!part) return;
+  const top = landingY({
+    sectionY: part.getBoundingClientRect().top + window.scrollY,
+    fromY: window.scrollY,
+    bar: document.querySelector<HTMLElement>(".site-bar")?.offsetHeight ?? 72,
+    tabs: document.querySelector<HTMLElement>(".menu-tabs")?.offsetHeight ?? 60,
+    hides: !window.matchMedia(WIDE).matches,
+  });
+  window.scrollTo({ top, behavior: prefersStill() ? "auto" : "smooth" });
+}
+
+/** A dish's price on the menu: the least it can be had for, with "from" where it can cost more (DAN-211, text 30). */
+function menuPrice(item: MenuItem, t: (key: CopyKey) => string): string {
+  const { pence, from } = leastPrice(item);
+  return from ? t("priceFrom").replace("{price}", formatPence(pence)) : formatPence(pence);
+}
 
 /** The menu, with the paper bill (DAN-101). `startOpen`: the bill is up when the page opens (the `/checkout` address). */
 export function MenuScreen({ startOpen = false }: { startOpen?: boolean }) {
@@ -45,7 +83,14 @@ function MenuList({ shop, menu, startOpen }: { shop: Shop; menu: Menu; startOpen
   // (a table the shop does not take orders from must first switch to collection, and a table whose bill is out takes nothing new).
   const offer = offerFor(shop.ordering, seat?.name ?? null, seat?.status === "paying");
   const canOrder = offer.open && offer.reason !== "table_off";
+  const atTable = orderingAtTable(offer.ways);
+  const [query, setQuery] = useState("");
+  // The phone's Back, for a dish, the search and the bill (DAN-211, text 30).
+  useEffect(watchBack, []);
   const categories = useMemo(() => [...menu.categories].sort((a, b) => a.sort - b.sort).filter((category) => menu.items.some((item) => item.categoryId === category.id)), [menu.categories, menu.items]);
+  // The search looks in the names as the guest reads them too (DAN-137).
+  const { names } = useMenuReading();
+  const slices = menuSlices(menu.categories, menu.items, query, (item) => names.get(refs.item(item.id)));
   const [choosing, setChoosing] = useState<{ item: MenuItem; from: CupFrom | null } | null>(null);
   // The drink whose cup has left its card for the studio (DAN-120): the card waits without it until it lands.
   const [flying, setFlying] = useState<number | null>(null);
@@ -72,12 +117,28 @@ function MenuList({ shop, menu, startOpen }: { shop: Shop; menu: Menu; startOpen
       }
     : null;
 
+  // Menus by time of day (DAN-166): the hours leave nothing to order now. The shop is open; ordering starts again with its next menu.
+  if (nothingServedNow(menu)) {
+    return (
+      <>
+        <Hero shop={shop} open={false} ways={offer.ways} />
+        {/* An order already sent is still on its way (DAN-259). */}
+        <div className="mt-3">
+          <YourOrder shop={shop} />
+        </div>
+        {/* What was on the order when the hours ended came off it. */}
+        <TakenOffNote className="mt-4" />
+        <NothingServed next={menu.serving?.next ?? null} />
+      </>
+    );
+  }
+
   // A shop that has just joined has no menu yet.
   if (menu.items.length === 0) {
     return (
       <>
         <Hero shop={shop} open={offer.open} ways={offer.ways} />
-        <div className="mt-6 rounded-card border border-rule bg-card px-6 py-12 text-center" data-testid="menu-empty">
+        <div className="mt-6 card px-6 py-12 text-center" data-testid="menu-empty">
           <h2 className="type-page">{t("menuEmptyTitle")}</h2>
           <p className="mt-2 type-lede text-ink-soft">{t("menuEmptyLede")}</p>
         </div>
@@ -86,34 +147,54 @@ function MenuList({ shop, menu, startOpen }: { shop: Shop; menu: Menu; startOpen
   }
 
   return (
-    <div className="pb-28 lg:pb-0">
-      <Hero shop={shop} open={offer.open} ways={offer.ways} />
-      <div className="mt-4">
-        <YourOrder hold={checkingOut} />
+    <div className={`menu-list ${atTable ? "menu-list-table" : ""}`}>
+      <Hero shop={shop} open={offer.open} ways={offer.ways} serving={menu.serving ?? null} />
+      <div className="mt-3">
+        <YourOrder shop={shop} hold={checkingOut} />
       </div>
       <div className="lg:grid lg:grid-cols-[minmax(0,1fr)_23rem] lg:items-start lg:gap-8">
         <div className="min-w-0" inert={billUp || undefined}>
           <h2 className="sr-only">{t("menu")}</h2>
-          <CategoryTabs categories={categories} />
+          <CategoryTabs
+            categories={query.trim() ? slices.map((slice) => slice.category) : categories}
+            all={categories}
+            catalogue={atTable}
+            query={query}
+            onQuery={setQuery}
+            onJump={(id) => {
+              setQuery("");
+              // The section is back on the page once the search has cleared.
+              window.setTimeout(() => jumpToCategory(id), 0);
+            }}
+          />
+          {query.trim() && slices.length === 0 ? (
+            <p className="mb-6 type-lede text-ink-soft" data-testid="search-none">
+              {t("searchNone")}
+            </p>
+          ) : null}
+          {atTable ? <OrderAgain menu={menu} canOrder={canOrder} onChoose={(item) => choose(item, null)} /> : null}
           <div className="space-y-10">
-            {categories.map((category) => (
-              <MenuSection
-                key={category.id}
-                category={category}
-                menu={menu}
-                items={menu.items.filter((item) => item.categoryId === category.id).sort((a, b) => a.number - b.number)}
-                canOrder={canOrder}
-                flying={flying}
-                onChoose={choose}
-              />
+            {slices.map((slice) => (
+              <MenuSection key={slice.category.id} category={slice.category} menu={menu} items={slice.items} canOrder={canOrder} flying={flying} onChoose={choose} />
             ))}
           </div>
         </div>
-        {/* The bill: beside the menu on a wide screen, at the foot of the screen on a phone. */}
-        <BillSheet shop={shop} menu={menu} wide={wide} startOpen={startOpen} />
+        {/* The bill: beside the menu on a wide screen, at the foot of the screen on a phone. Call staff sits with it at a table.
+            As tall as the menu, so the bill has the menu's whole length to stay in view along. */}
+        <div className="lg:self-stretch">
+          {atTable && seat?.token && wide ? (
+            <div className="mb-3">
+              <CallStaff token={seat.token} />
+            </div>
+          ) : null}
+          <BillSheet shop={shop} menu={menu} wide={wide} startOpen={startOpen} />
+        </div>
       </div>
+      {atTable && seat?.token && !wide ? <CallStaff token={seat.token} dock /> : null}
       {/* Once another guest at the table has sent its order, where the bill was. */}
       <TableSentNote />
+      {/* What came off the order when its hours ended (DAN-166). The bill says it while it is up, and beside the menu on a wide screen. */}
+      {wide || checkingOut ? null : <TakenOffNote float />}
 
       {/* A drink is built in the studio, its cup in view throughout (DAN-120); anything else has the item sheet. */}
       {choosing && chosen ? isDrinkBuilderItem(choosing.item) ? <DrinkStudio {...chosen} from={choosing.from} onLanded={() => setFlying(null)} /> : <DishChooser {...chosen} /> : null}
@@ -122,80 +203,149 @@ function MenuList({ shop, menu, startOpen }: { shop: Shop; menu: Menu; startOpen
 }
 
 /**
- * The shop at the top of its menu (DAN-100): its name large on its own
- * colour, that it is open, and what to expect. Soft shapes sit behind it.
+ * The shop at the top of its menu (DAN-100): its name on its own colour, that
+ * it is open, and where it is, kept short so the food starts on the first
+ * screen of a phone (DAN-219; before, it was twice as tall, with a sentence
+ * about ordering ahead). The colour is plain, with one soft light on it, so
+ * nothing crosses the words (DAN-191).
  * A shop not taking orders says so once, above this panel (DAN-114): the
- * panel then keeps to the shop's name and where it is, and invites no order.
+ * panel then keeps to the shop's name and where it is.
+ * A guest at a table also reads that the order is brought to them.
  */
-function Hero({ shop, open, ways }: { shop: Shop; open: boolean; ways: string[] }) {
+function Hero({ shop, open, ways, serving = null }: { shop: Shop; open: boolean; ways: Way[]; serving?: Serving | null }) {
   const { t, locale } = useI18n();
-  const lede = ways.includes("eat_in") ? t("heroTable") : ways.includes("delivery") ? t("heroDelivery") : t("heroCollect");
+  // The menus being served now, and when each ends (DAN-166): "Breakfast until 11:30".
+  const served = open ? (serving?.menus ?? []).map((menu) => ({ id: menu.id, line: servingLine(menu, primaryName(menu.nameEn, menu.nameZh, locale), t) })) : [];
+  const path = useSitePath();
+  const line = open ? tableLine(shop.ordering, ways) : null;
+  const other = secondaryName(shop.name, shop.nameZh, locale);
   const where = [shop.address, shop.city].filter(Boolean).join(", ");
+  // Book a table (DAN-157), where the cloud says the shop takes bookings online.
+  const booking = shop.bookings?.offered === true;
   return (
-    <section className="relative isolate overflow-hidden rounded-sheet bg-accent text-on-accent" aria-labelledby="shop-title" data-testid="shop-hero">
-      <HeroShapes />
-      <div className="relative px-5 pt-6 pb-6 sm:px-8 sm:pt-10 sm:pb-9">
-        {open ? (
-          <p className="arrive mb-4 inline-flex items-center gap-2 rounded-full bg-black/20 px-3 py-1 text-sm font-medium" data-testid="open-now">
-            <span className="live-dot text-[#86efac]" aria-hidden />
-            {t("openNow")}
+    <section className="relative isolate overflow-hidden rounded-panel bg-accent text-on-accent" aria-labelledby="shop-title" data-testid="shop-hero">
+      <span aria-hidden className="absolute inset-0 -z-10 bg-[radial-gradient(85%_130%_at_100%_0%,rgb(255_255_255/0.2),transparent_62%)]" />
+      <div className="relative px-5 py-4 sm:px-7 sm:py-6">
+        {/* Both names on one line where there is room for them. */}
+        <div className="arrive flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+          <h1 id="shop-title" className="font-display text-[1.75rem] leading-tight font-[650] tracking-[-0.03em] sm:text-[2.5rem]">
+            {primaryName(shop.name, shop.nameZh, locale)}
+          </h1>
+          {other ? <p className="font-zh opacity-90 sm:text-xl">{other}</p> : null}
+        </div>
+        {line ? (
+          <p className="arrive mt-1 text-sm leading-relaxed opacity-95 sm:text-base" style={{ animationDelay: "60ms" }}>
+            {t(line)}
           </p>
         ) : null}
-        <h1 id="shop-title" className="arrive max-w-[14ch] font-display text-[2.6rem] leading-[0.95] font-extrabold tracking-[-0.03em] sm:text-6xl" style={{ animationDelay: "60ms" }}>
-          {primaryName(shop.name, shop.nameZh, locale)}
-        </h1>
-        {secondaryName(shop.name, shop.nameZh, locale) ? (
-          <p className="arrive mt-1.5 font-zh text-xl opacity-90" style={{ animationDelay: "100ms" }}>
-            {secondaryName(shop.name, shop.nameZh, locale)}
-          </p>
-        ) : null}
-        {open ? (
-          <p className="arrive mt-3 max-w-md text-[0.98rem] leading-relaxed opacity-95" style={{ animationDelay: "140ms" }}>
-            {lede}
-          </p>
-        ) : null}
-        {where || shop.phone ? (
-          <p className="arrive mt-4 flex flex-wrap items-center gap-2 text-sm" style={{ animationDelay: "180ms" }}>
-            {where ? <span className="rounded-full bg-black/15 px-3 py-1">{where}</span> : null}
+        {open || where || shop.phone || booking ? (
+          <div className="arrive mt-3 flex flex-wrap items-center gap-2 text-sm" style={{ animationDelay: "100ms" }}>
+            {open ? (
+              <p className="inline-flex items-center gap-2 rounded-small bg-black/20 px-3 py-1 font-medium" data-testid="open-now">
+                <span className="live-dot text-[#86efac]" aria-hidden />
+                {t("openNow")}
+              </p>
+            ) : null}
+            {served.length > 0 ? (
+              <ul className="flex flex-wrap items-center gap-2 font-medium" data-testid="serving-now">
+                {served.map((menu) => (
+                  <li key={menu.id} className="rounded-small bg-black/20 px-3 py-1" data-testid="serving-menu">
+                    {menu.line}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            {where ? <p className="rounded-small bg-black/15 px-3 py-1">{where}</p> : null}
             {shop.phone ? (
-              <a className="press rounded-full bg-white/15 px-3 py-1 font-medium underline-offset-4 hover:underline" href={`tel:${shop.phone.replace(/\s/g, "")}`}>
+              <a className="press relative rounded-small bg-white/15 px-3 py-1 font-medium underline-offset-4 after:absolute after:inset-x-0 after:-inset-y-2 hover:underline" href={`tel:${shop.phone.replace(/\s/g, "")}`}>
                 {shop.phone}
               </a>
             ) : null}
-          </p>
+            {booking ? (
+              <Link href={path("/book")} prefetch={false} className="press relative rounded-small bg-white px-3 py-1 font-medium text-ink after:absolute after:inset-x-0 after:-inset-y-2 hover:bg-white/90" data-testid="book-table">
+                {t("bookTable")}
+              </Link>
+            ) : null}
+          </div>
         ) : null}
       </div>
     </section>
   );
 }
 
-/** Rounds of the shop's own colour, lighter and darker. They hold still (DAN-114). Decoration only. */
-function HeroShapes() {
+/**
+ * Menus by time of day (DAN-166): the hours leave nothing to order now. Says
+ * so, and when ordering starts again, where the shop's next menu says when.
+ */
+function NothingServed({ next }: { next: ServingNext | null }) {
+  const { t, locale } = useI18n();
+  const again = startsAgain(next, t, locale);
   return (
-    <span aria-hidden className="absolute inset-0 -z-10">
-      <span className="absolute inset-0 bg-gradient-to-br from-white/10 via-transparent to-black/25" />
-      <span className="absolute -top-16 -right-12 size-64 rounded-full bg-white/12" />
-      <span className="absolute top-10 right-24 size-20 rounded-full bg-white/18" />
-      <span className="absolute -bottom-24 right-6 size-72 rounded-full bg-black/15" />
-      <span className="absolute bottom-8 right-40 size-9 rounded-full bg-white/25" />
-      <span className="absolute -top-24 -left-24 size-72 rounded-full border-[28px] border-white/8" />
-    </span>
+    <div className="mt-6 card px-6 py-12 text-center" data-testid="nothing-served">
+      <h2 className="type-page">{t("nothingServed")}</h2>
+      {again ? (
+        <p className="mt-2 type-lede text-ink-soft" data-testid="ordering-starts">
+          {again}
+        </p>
+      ) : null}
+    </div>
   );
 }
 
 /**
  * The categories, as tabs that stay at the top while the menu scrolls under
- * them. The tab of the section in view is lit, by a pill that slides to it;
- * a tab tapped brings its section into view.
+ * them: one track, as every choice of a few is (DAN-191). The tab of the
+ * section in view stands on the surface, on a highlight that slides to it; a tab
+ * tapped brings its section into view. Where more tabs are out of sight, the
+ * words fade at that end of the track.
  */
-function CategoryTabs({ categories }: { categories: Category[] }) {
+function CategoryTabs({
+  categories,
+  all,
+  catalogue,
+  query,
+  onQuery,
+  onJump,
+}: {
+  categories: Category[];
+  /** Every category, for the list. The tabs themselves follow the search. */
+  all: Category[];
+  /** The all-categories button, only while ordering at a table. */
+  catalogue: boolean;
+  query: string;
+  onQuery: (value: string) => void;
+  onJump: (id: string) => void;
+}) {
   const { t, locale } = useI18n();
   // The guest's language changes the tabs' widths (DAN-137).
   const { reading, names } = useMenuReading();
   const [active, setActive] = useState(categories[0]?.id ?? null);
+  const [open, setOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [fade, setFade] = useState({ left: false, right: false });
   const quietUntil = useRef(0);
   const row = useRef<HTMLDivElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const search = useRef<HTMLInputElement>(null);
   const [pill, setPill] = useState<{ x: number; width: number } | null>(null);
+  const showList = catalogue && all.length >= 2;
+  const showSearch = searchOpen || query.trim().length > 0;
+
+  useEffect(() => {
+    if (!open) return;
+    const pointer = (event: PointerEvent) => {
+      if (!list.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const key = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("pointerdown", pointer);
+    window.addEventListener("keydown", key);
+    return () => {
+      window.removeEventListener("pointerdown", pointer);
+      window.removeEventListener("keydown", key);
+    };
+  }, [open]);
 
   // Which section is in view: the last whose top has passed under the bars, or the last of all at the foot of the page.
   useEffect(() => {
@@ -206,7 +356,7 @@ function CategoryTabs({ categories }: { categories: Category[] }) {
       let current = categories[0]?.id ?? null;
       for (const category of categories) {
         const section = document.getElementById(`category-${category.id}`);
-        if (section && section.getBoundingClientRect().top <= UNDER_BARS) current = category.id;
+        if (section && section.getBoundingClientRect().top <= underBars()) current = category.id;
       }
       if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4) current = categories.at(-1)?.id ?? current;
       setActive(current);
@@ -222,7 +372,7 @@ function CategoryTabs({ categories }: { categories: Category[] }) {
     };
   }, [categories]);
 
-  // The pill sits under the lit tab, and the row scrolls to keep that tab in sight.
+  // The highlight sits under the lit tab, and the row scrolls to keep that tab in sight.
   useLayoutEffect(() => {
     const container = row.current;
     const place = () => {
@@ -237,30 +387,155 @@ function CategoryTabs({ categories }: { categories: Category[] }) {
     const resized = new ResizeObserver(place);
     if (container) resized.observe(container);
     return () => resized.disconnect();
-  }, [active, locale, reading, names]);
+    // The tabs shown change with a search: the lit tab may have moved (DAN-180).
+  }, [active, categories, locale, reading, names]);
 
-  if (categories.length < 2) return <div className="h-4" aria-hidden />;
-  return (
-    <nav className="sticky top-16 z-20 -mx-4 mb-4 bg-paper px-4 py-2.5 lg:mx-0 lg:px-0" aria-label={t("menu")}>
-      <div ref={row} className="no-scrollbar relative flex gap-1.5 overflow-x-auto">
-        {pill ? <span aria-hidden className="tab-pill absolute top-0 left-0 h-full rounded-full bg-ink" style={{ width: pill.width, transform: `translateX(${pill.x}px)` }} /> : null}
-        {categories.map((category) => (
-          <button
-            key={category.id}
-            type="button"
-            data-tab={category.id}
-            aria-pressed={category.id === active}
-            onClick={() => {
-              setActive(category.id);
-              quietUntil.current = Date.now() + 900;
-              document.getElementById(`category-${category.id}`)?.scrollIntoView({ behavior: prefersStill() ? "auto" : "smooth", block: "start" });
-            }}
-            className={`press relative z-10 min-h-control shrink-0 cursor-pointer rounded-full px-4 whitespace-nowrap transition-colors duration-200 ${category.id === active ? "text-paper" : "text-ink-soft hover:text-ink"}`}
-          >
-            <CategoryTabName category={category} />
-          </button>
-        ))}
+  useEffect(() => {
+    const container = row.current;
+    if (!container) return;
+    const look = () => {
+      const max = container.scrollWidth - container.clientWidth;
+      setFade({ left: container.scrollLeft > 4, right: max - container.scrollLeft > 4 });
+    };
+    look();
+    container.addEventListener("scroll", look, { passive: true });
+    const resized = new ResizeObserver(look);
+    resized.observe(container);
+    return () => {
+      container.removeEventListener("scroll", look);
+      resized.disconnect();
+    };
+  }, [categories, locale, reading, names]);
+
+  useEffect(() => {
+    if (showSearch) search.current?.focus();
+  }, [showSearch]);
+
+  // The phone's Back closes the search, and the customer stays in the shop (DAN-211, text 30).
+  const closeSearch = useCallback(() => {
+    onQuery("");
+    setSearchOpen(false);
+  }, [onQuery]);
+  useEffect(() => (searchOpen ? opened("search", closeSearch) : undefined), [searchOpen, closeSearch]);
+
+  /** The keyboard's search key, and the button beside the box: the keyboard goes away, and the first dish found comes under the box. */
+  const find = () => {
+    search.current?.blur();
+    // Its list, which stands still: the dish itself may still be rising into place.
+    if (query.trim()) bringUnderBars(document.querySelector(".menu-section ul"));
+  };
+
+  if (!showList && categories.length < 2 && !showSearch) {
+    return (
+      <div className="mb-4 flex justify-end">
+        <IconButton label={t("searchMenu")} onClick={() => setSearchOpen(true)} data-testid="menu-search-open">
+          <Search className="size-5" />
+        </IconButton>
       </div>
+    );
+  }
+  return (
+    <nav className="menu-tabs sticky top-[var(--site-bar,4.5rem)] z-20 -mx-4 mb-4 bg-paper px-4 py-2 transition-[top] duration-300 lg:-mx-4 lg:px-4" aria-label={t("menu")} data-testid="category-tabs">
+      <div className="flex items-center gap-2">
+        {showList ? (
+          <div ref={list} className="relative shrink-0">
+            <IconButton label={t("allCategories")} aria-expanded={open} aria-controls="category-list" onClick={() => setOpen((value) => !value)} data-testid="all-categories">
+              <MenuIcon className="size-5" />
+            </IconButton>
+            {open ? (
+              <ul id="category-list" data-testid="category-list" className="absolute top-full left-0 z-30 mt-2 max-h-80 w-64 overflow-auto rounded-tile bg-card p-1 shadow-float">
+                {all.map((category) => (
+                  <li key={category.id}>
+                    <button
+                      type="button"
+                      className="press flex min-h-11 w-full cursor-pointer items-center rounded-row px-3 text-left hover:bg-tint-1"
+                      onClick={() => {
+                        setOpen(false);
+                        onJump(category.id);
+                      }}
+                    >
+                      <CategoryTabName category={category} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </div>
+        ) : null}
+        <div className="min-w-0 flex-1">
+          <div className="w-fit max-w-full rounded-control bg-tint-2">
+          <div
+            ref={row}
+            className="tab-row no-scrollbar relative flex min-w-0 overflow-x-auto p-1"
+            data-fade-left={fade.left || undefined}
+            data-fade-right={fade.right || undefined}
+            data-testid="category-tab-row"
+          >
+            {pill ? <span aria-hidden className="tab-pill absolute top-1 bottom-1 left-0 rounded-small bg-card shadow-knob" style={{ width: pill.width, transform: `translateX(${pill.x}px)` }} /> : null}
+            {categories.map((category) => (
+              <button
+                key={category.id}
+                type="button"
+                data-tab={category.id}
+                aria-pressed={category.id === active}
+                onClick={() => {
+                  setActive(category.id);
+                  quietUntil.current = Date.now() + 900;
+                  jumpToCategory(category.id);
+                }}
+                className={`press relative z-10 min-h-9 shrink-0 cursor-pointer rounded-small px-3.5 text-[0.9375rem] whitespace-nowrap transition-colors duration-200 after:absolute after:inset-x-0 after:-inset-y-1 ${category.id === active ? "text-ink" : "text-ink-soft hover:text-ink"}`}
+              >
+                <CategoryTabName category={category} />
+              </button>
+            ))}
+          </div>
+          </div>
+        </div>
+        {showSearch ? (
+          <IconButton
+            label={t("searchClose")}
+            onClick={() => {
+              closed("search");
+              closeSearch();
+            }}
+            data-testid="menu-search-close"
+          >
+            <CloseIcon className="size-5" />
+          </IconButton>
+        ) : (
+          <IconButton label={t("searchMenu")} onClick={() => setSearchOpen(true)} data-testid="menu-search-open">
+            <Search className="size-5" />
+          </IconButton>
+        )}
+      </div>
+      {showSearch ? (
+        <form
+          role="search"
+          className="mt-2 flex items-center gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            find();
+          }}
+        >
+          <label className="sr-only" htmlFor="menu-search">
+            {t("searchMenu")}
+          </label>
+          <input
+            ref={search}
+            id="menu-search"
+            type="search"
+            enterKeyHint="search"
+            value={query}
+            onChange={(event) => onQuery(event.target.value)}
+            placeholder={t("searchMenuHint")}
+            className="field min-h-11 min-w-0 flex-1 rounded-control px-4"
+            data-testid="menu-search"
+          />
+          <IconButton label={t("searchMenu")} onClick={find} data-testid="menu-search-go">
+            <Search className="size-5" />
+          </IconButton>
+        </form>
+      ) : null}
     </nav>
   );
 }
@@ -273,16 +548,16 @@ function CategoryTabName({ category }: { category: Category }) {
       <span className="font-display" lang={shown.lang}>
         {shown.primary}
       </span>
-      {shown.secondary ? <span className={`ml-1.5 ${secondaryZh(shown)} text-sm opacity-80`}>{shown.secondary}</span> : null}
+      {shown.secondary ? <span className={`ml-1.5 ${secondaryZh(shown)} text-sm`}>{shown.secondary}</span> : null}
     </>
   );
 }
 
 /**
  * One category: its name, then its items. Where any item in it has a photo
- * the items are cards with pictures; where none has, they are rows that say
- * more, so a shop with no photos reads as well as one with them. A drink
- * the site can draw has its cup for a picture (DAN-120), photo or none.
+ * the items are cards with pictures; where none has, they are rows on one
+ * card that say more, so a shop with no photos reads as well as one with them.
+ * A drink the site can draw has its cup for a picture (DAN-120), photo or none.
  */
 function MenuSection({
   category,
@@ -317,7 +592,7 @@ function MenuSection({
         </h3>
         <span className="shrink-0 type-hint text-ink-soft">{t("categoryCount").replace("{n}", String(items.length))}</span>
       </div>
-      <ul className={pictured ? `grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 ${cups ? "xl:grid-cols-4" : ""}` : "grid gap-3 sm:grid-cols-2"}>
+      <ul className={pictured ? `grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 ${cups ? "xl:grid-cols-4" : ""}` : "card px-5 py-1 sm:grid sm:grid-cols-2 sm:gap-x-10"}>
         {items.map((item, index) => (
           <Dish
             key={item.id}
@@ -325,6 +600,7 @@ function MenuSection({
             item={item}
             layout={isDrinkBuilderItem(item) ? "cup" : pictured ? "card" : "row"}
             qty={countOf(basket, item.number)}
+            line={plainLineOf(basket, item.number)}
             canOrder={canOrder}
             dishAddons={extrasFor(item, menu.addons)}
             away={flying === item.number}
@@ -337,13 +613,14 @@ function MenuSection({
 }
 
 /**
- * One item on the menu, as on the website's demo (DAN-114): its picture, its
+ * One item on the menu: its picture 8px inside the card (DAN-191), its
  * number, its name and price, and a plus. How it is taken, what a set
  * includes and the allergens it lists are on its sheet, which a tap on the
  * card opens; an item that lists any allergen, or has a choice that brings
- * one, carries a small "Allergens" mark. The plus adds a plain item, one a
- * tap; an item with choices opens its sheet. How many are on the bill is
- * said on the card, and taken off on the bill.
+ * one, carries a small "Allergens" mark (DAN-114, back with DAN-188). The
+ * allergens themselves are on that sheet and at the checkout.
+ * The plus adds a plain item, one a tap; an item with choices opens its sheet.
+ * A plain item already on the bill shows − qty + on the card.
  *
  * A drink the site can draw (DAN-120) has its cup for a picture, as it comes
  * before anything is chosen, standing on the drink's own colour: its studio
@@ -355,6 +632,7 @@ function Dish({
   item,
   layout,
   qty,
+  line,
   canOrder,
   dishAddons,
   away = false,
@@ -364,6 +642,7 @@ function Dish({
   item: MenuItem;
   layout: "cup" | "card" | "row";
   qty: number;
+  line: ReturnType<typeof plainLineOf>;
   canOrder: boolean;
   dishAddons: Addon[];
   away?: boolean;
@@ -373,6 +652,7 @@ function Dish({
   const constraintGroups = useConstraintGroups();
   const ordering = useOrderBasket();
   const [failed, setFailed] = useState(false);
+  const [added, setAdded] = useState(false);
   const cup = useRef<HTMLSpanElement>(null);
   const look = useMemo(() => (layout === "cup" ? resolveDrinkVisual(item, firstChoices(item)) : null), [layout, item]);
   const groups = item.options ?? [];
@@ -382,12 +662,17 @@ function Dish({
   const name = shown.primary;
   const label = `${item.number} ${name}`;
   const photo = failed ? null : photoUrl(item.photo, "thumb");
-  // An option that costs more makes the price a starting price.
-  const from = groups.some((group) => group.kind === "one" && group.choices.some((choice) => choice.pricePence > 0));
-  const price = from ? t("priceFrom").replace("{price}", formatPence(item.pricePence)) : formatPence(item.pricePence);
-  const listsAllergens = item.allergens.length > 0 || groups.some((group) => group.choices.some((choice) => choice.allergens.length > 0));
+  const price = menuPrice(item, t);
+  const simple = !asks && Boolean(line);
   // The bill prints what was added (DAN-114): nothing flies to it.
-  const addOne = () => ordering.add(plain(item.number), 1);
+  const addOne = () => {
+    ordering.add(plain(item.number), 1);
+    setAdded(true);
+  };
+  const takeOne = () => {
+    if (ordering.table && line?.id) ordering.change(line, -1);
+    else ordering.add(plain(item.number), -1);
+  };
   // Where the card's cup is and what it shows, its photo or its picture if drawn: it travels from here. A sold-out cup is grey, and stays.
   const choose = () => {
     const box = item.soldOut ? null : cup.current;
@@ -395,51 +680,76 @@ function Dish({
     const photo = look && picture?.dataset.photo === "true" ? photoOf(look) : null;
     onChoose(box ? { rect: box.getBoundingClientRect(), picture: picture?.dataset.drawn === "true" ? picture.querySelector("canvas") : null, photo } : null);
   };
+  useEffect(() => {
+    if (!added) return;
+    const timer = window.setTimeout(() => setAdded(false), 700);
+    return () => window.clearTimeout(timer);
+  }, [added]);
 
-  const soldOut = item.soldOut ? <span className="rounded-full bg-card px-2.5 py-0.5 type-tag whitespace-nowrap text-ink">{t("soldOut")}</span> : null;
+  const soldOut = item.soldOut ? <span className="block rounded-small bg-ink px-3 py-1 type-tag whitespace-nowrap text-paper">{t("soldOut")}</span> : null;
   const plus =
-    item.soldOut || !canOrder ? null : (
+    item.soldOut || !canOrder ? null : simple && qty > 0 ? (
+      <span className="pointer-events-auto relative z-10 inline-flex items-center gap-1" data-testid={`stepper-${item.number}`}>
+        <QtyButton label={`${t("remove")}: ${label}`} className="size-10" onClick={takeOne} data-testid={`less-${item.number}`}>
+          <MinusIcon className="size-4" />
+        </QtyButton>
+        <span className="min-w-6 text-center font-display text-base tabular-nums" data-testid={`qty-${item.number}`}>
+          {qty}
+        </span>
+        <QtyButton label={`${t("add")}: ${label}`} tone="accent" className="size-10" disabled={qty >= MAX_QTY} onClick={addOne} data-testid={`more-${item.number}`}>
+          {added ? <TickIcon className="size-4" /> : <PlusIcon className="size-4" />}
+        </QtyButton>
+      </span>
+    ) : (
       <button
         type="button"
         aria-label={`${t(asks ? "choose" : "add")}: ${label}`}
         disabled={!asks && qty >= MAX_QTY}
-        className="press grid size-control cursor-pointer place-items-center rounded-full bg-accent text-on-accent hover:bg-accent-deep disabled:cursor-not-allowed disabled:opacity-40"
+        className={`press grid size-control cursor-pointer place-items-center rounded-full bg-accent text-on-accent hover:bg-accent-deep disabled:cursor-not-allowed disabled:bg-tint-3 disabled:text-ink-soft ${added ? "add-confirm" : ""}`}
         onClick={asks ? choose : addOne}
-        data-testid={asks ? `choose-${item.number}` : undefined}
+        data-testid={asks ? `choose-${item.number}` : `add-${item.number}`}
+        data-added={added || undefined}
       >
-        <PlusIcon className="size-5" />
+        {added ? <TickIcon className="size-5" /> : <PlusIcon className="size-5" />}
       </button>
     );
 
-  const mark = listsAllergens ? (
-    <span className="flex items-center gap-1 text-[0.7rem] leading-4 font-medium tracking-wide text-ink-soft uppercase" data-testid={`allergens-${item.number}`}>
-      <Info className="size-3 shrink-0" strokeWidth={2.25} aria-hidden />
+  const mark = listsAllergens(item) ? (
+    <span className="flex items-center gap-1 text-[0.8125rem] leading-4 text-ink-soft" data-testid={`allergens-${item.number}`}>
+      <Info className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
       {t("allergens")}
     </span>
   ) : null;
 
   // What it carries from the shop's own groups (DAN-69): an age limit, say. Said here, and confirmed at checkout.
   const carries = ownLabels(carried(item), constraintGroups, locale).map((group) => (
-    <p key={group.id} className="mt-1 text-[0.7rem] tracking-wide text-accent-ink uppercase" data-testid={`constraints-${item.number}`}>
+    <p key={group.id} className="mt-1 text-[0.8125rem] leading-snug font-medium text-accent-ink" data-testid={`constraints-${item.number}`}>
       {group.name}: {group.names.join(" · ")}
     </p>
   ));
 
   const inOrder =
-    qty > 0 ? (
-      <span className="arrive inline-flex items-center gap-1 rounded-full bg-accent-tint px-2 py-0.5 text-xs font-semibold text-accent-ink">
+    qty > 0 && !simple ? (
+      <span className={`arrive inline-flex items-center gap-1 rounded-small px-3 py-1 type-tag ${layout !== "row" ? "bg-card text-ink max-[22.5rem]:px-2 max-[22.5rem]:text-[0.8125rem]" : "bg-accent-tint text-accent-tint-ink"}`}>
         <Figure value={`${qty} ${t("inOrder")}`} live testId={`in-order-${item.number}`} />
+      </span>
+    ) : qty > 0 && simple ? (
+      <span className="sr-only" data-testid={`in-order-${item.number}`}>
+        {qty} {t("inOrder")}
       </span>
     ) : null;
 
+  // − qty + is on the card in place of the +.
+  const stepping = simple && qty > 0 && !item.soldOut && canOrder;
+
   if (layout === "row") {
     return (
-      <li className="rise" style={{ "--i": index } as React.CSSProperties} data-testid={`dish-${item.number}`}>
-        <article className="lift relative flex h-full gap-3 rounded-card border border-rule bg-card p-4">
-          <button type="button" className="absolute inset-0 z-0 cursor-pointer rounded-card" aria-label={label} aria-haspopup="dialog" onClick={choose} />
-          <span className={`pointer-events-none relative w-8 shrink-0 font-display text-lg tabular-nums ${item.soldOut ? "text-ink-soft" : "text-accent-ink"}`}>{item.number}</span>
+      <li className="rise border-t border-rule-faint first:border-t-0 sm:[&:nth-child(2)]:border-t-0" style={{ "--i": index } as React.CSSProperties} data-testid={`dish-${item.number}`}>
+        <article className="relative flex h-full gap-3 py-4">
+          <button type="button" className="absolute -inset-x-3 inset-y-1 z-0 cursor-pointer rounded-row transition-colors duration-150 hover:bg-tint-1" aria-label={label} aria-haspopup="dialog" onClick={choose} />
+          <span className={`pointer-events-none relative w-7 shrink-0 font-display text-[1.0625rem] leading-snug tabular-nums ${item.soldOut ? "text-ink-soft" : "text-accent-ink"}`}>{item.number}</span>
           <div className="pointer-events-none relative min-w-0 flex-1">
-            <p className="type-sub leading-snug" lang={shown.lang}>
+            <p className={`font-display text-[1.0625rem] leading-snug ${item.soldOut ? "text-ink-soft" : ""}`} lang={shown.lang}>
               {name}
             </p>
             {shown.secondary ? <p className={`${secondaryZh(shown)} text-ink-soft`}>{shown.secondary}</p> : null}
@@ -449,39 +759,10 @@ function Dish({
             {inOrder ? <p className="mt-2">{inOrder}</p> : null}
           </div>
           <div className="relative z-10 flex shrink-0 flex-col items-end justify-between gap-3">
-            <span className={`font-display text-lg whitespace-nowrap ${item.soldOut ? "text-ink-soft" : ""}`}>{price}</span>
-            {item.soldOut ? <span className="rounded-full bg-tint-2 px-2.5 py-0.5 type-tag whitespace-nowrap text-ink">{t("soldOut")}</span> : plus}
-          </div>
-        </article>
-      </li>
-    );
-  }
-
-  if (look) {
-    return (
-      <li className="rise" style={{ "--i": index } as React.CSSProperties} data-testid={`dish-${item.number}`}>
-        <article className="lift cup-card" style={{ "--drink": drinkTint(look) } as React.CSSProperties} data-sold-out={item.soldOut || undefined}>
-          <button type="button" className="absolute inset-0 z-0 cursor-pointer rounded-card" aria-label={label} aria-haspopup="dialog" onClick={choose} />
-          <div className="cup-card__stage">
-            <span ref={cup} className="cup-card__cup" data-away={away || undefined} data-testid={`cup-${item.number}`}>
-              <CupPicture look={look} size="card" />
+            <span className={`font-display text-[1.0625rem] leading-snug whitespace-nowrap ${item.soldOut ? "text-ink-soft" : ""}`} data-testid={`price-${item.number}`}>
+              {price}
             </span>
-            <span className="absolute top-2 left-2 rounded-full bg-card px-2 py-0.5 font-display text-xs text-accent-ink">{item.number}</span>
-            {soldOut || inOrder ? <span className="absolute top-2 right-2">{soldOut ?? inOrder}</span> : null}
-          </div>
-          <div className="pointer-events-none relative flex flex-1 flex-col px-3 pb-3">
-            <p className="font-display text-[1.02rem] leading-tight" lang={shown.lang}>
-              {name}
-            </p>
-            {shown.secondary ? <p className={`mt-0.5 ${secondaryZh(shown)} text-sm text-ink-soft`}>{shown.secondary}</p> : null}
-            {carries}
-            <div className="mt-auto flex items-end justify-between gap-2 pt-3">
-              <span className="min-w-0">
-                {mark}
-                <span className={`mt-0.5 block font-display text-[1.05rem] whitespace-nowrap ${item.soldOut ? "text-ink-soft" : ""}`}>{price}</span>
-              </span>
-              <span className="pointer-events-auto relative z-10">{plus}</span>
-            </div>
+            {item.soldOut ? soldOut : plus}
           </div>
         </article>
       </li>
@@ -490,31 +771,141 @@ function Dish({
 
   return (
     <li className="rise" style={{ "--i": index } as React.CSSProperties} data-testid={`dish-${item.number}`}>
-      <article className="lift relative flex h-full flex-col overflow-hidden rounded-card border border-rule bg-card">
-        <button type="button" className="absolute inset-0 z-0 cursor-pointer rounded-card" aria-label={label} aria-haspopup="dialog" onClick={choose} />
-        <div className="pointer-events-none relative aspect-[4/3] overflow-hidden bg-accent-tint">
-          {photo ? (
+      <article className={`lift relative flex h-full flex-col card p-2 ${look ? "cup-card" : ""}`} style={look ? ({ "--drink": drinkTint(look) } as React.CSSProperties) : undefined} data-sold-out={item.soldOut || undefined}>
+        <button type="button" className="absolute inset-0 z-0 cursor-pointer rounded-panel" aria-label={label} aria-haspopup="dialog" onClick={choose} />
+        <div className={`pointer-events-none relative ${look ? "cup-card__stage" : "aspect-square overflow-hidden rounded-tile bg-accent-tint sm:aspect-[5/4]"}`}>
+          {look ? (
+            <span ref={cup} className="cup-card__cup" data-away={away || undefined} data-testid={`cup-${item.number}`}>
+              <CupPicture look={look} size="card" />
+            </span>
+          ) : photo ? (
             // eslint-disable-next-line @next/next/no-img-element -- sized by the cloud already
-            <img src={photo} alt="" loading="lazy" decoding="async" className={`size-full object-cover ${item.soldOut ? "grayscale" : ""}`} onError={() => setFailed(true)} data-testid={`photo-${item.number}`} />
+            <img src={photo} alt="" loading="lazy" decoding="async" className={`size-full object-cover ${item.soldOut ? "opacity-60 grayscale" : ""}`} onError={() => setFailed(true)} data-testid={`photo-${item.number}`} />
           ) : (
-            <span className="grid size-full place-items-center font-display text-5xl font-extrabold text-accent/35">{item.number}</span>
+            <span className={`grid size-full place-items-center font-display text-5xl tracking-tight tabular-nums ${item.soldOut ? "text-ink-soft" : "text-accent-tint-ink"}`}>{item.number}</span>
           )}
-          <span className="absolute top-2 left-2 rounded-full bg-card px-2 py-0.5 font-display text-xs text-accent-ink">{item.number}</span>
-          {/* Sold out is said on the picture, where the count would be: in the row below it would squeeze the price. */}
-          {soldOut || inOrder ? <span className="absolute top-2 right-2">{soldOut ?? inOrder}</span> : null}
+          {/* On a photo or a cup the number has a ground of its own; with neither it is the picture. */}
+          {look || photo ? <span className="absolute top-2 left-2 grid h-7 min-w-7 place-items-center rounded-small bg-card px-2 font-display text-sm tabular-nums text-accent-ink">{item.number}</span> : null}
+          {/* Sold out, and how many are in the order, are said on the picture: in the row below they would squeeze the price.
+              The count is at its foot, so on a phone it never meets the number. */}
+          {soldOut ? <span className="absolute top-2 right-2">{soldOut}</span> : null}
+          {inOrder ? <span className="absolute bottom-2 left-2 max-[22.5rem]:bottom-1.5 max-[22.5rem]:left-1.5">{inOrder}</span> : null}
         </div>
-        <div className="pointer-events-none relative flex flex-1 flex-col p-3">
-          <p className="font-display text-[1.02rem] leading-tight" lang={shown.lang}>
+        <div className="pointer-events-none relative flex flex-1 flex-col px-2 pt-3">
+          <p className={`font-display text-base leading-tight ${item.soldOut ? "text-ink-soft" : ""}`} lang={shown.lang}>
             {name}
           </p>
           {shown.secondary ? <p className={`mt-0.5 ${secondaryZh(shown)} text-sm text-ink-soft`}>{shown.secondary}</p> : null}
           {carries}
-          <div className="mt-auto flex items-end justify-between gap-2 pt-3">
-            <span className="min-w-0">
-              {mark}
-              <span className={`mt-0.5 block font-display text-[1.05rem] whitespace-nowrap ${item.soldOut ? "text-ink-soft" : ""}`}>{price}</span>
+          {/* The mark has a line of its own, so it never meets the control. The price and the + share the last line. − qty +
+              is wider than the +: where the two do not fit on one line, on a phone, it goes under the price and covers
+              nothing (DAN-188). While it shows, a tap on the foot's own space is not a tap on the card: the + has just
+              moved, and a second tap where it was would otherwise open the item's sheet. */}
+          <div className={`mt-auto pt-2 ${stepping ? "pointer-events-auto" : ""}`}>
+            {mark ? <p className="mb-1">{mark}</p> : null}
+            <div className={`flex items-end justify-between gap-x-2 gap-y-1.5 ${stepping ? "flex-wrap" : ""}`}>
+              <span className={`min-w-0 pb-2 font-display text-[1.0625rem] leading-tight ${item.soldOut ? "text-ink-soft" : ""}`} data-testid={`price-${item.number}`}>
+                {price}
+              </span>
+              {/* 8px from the card's own edges, so its round corner sits inside the card's. */}
+              <span className="pointer-events-auto relative z-10 -mr-2 ml-auto">{plus}</span>
+            </div>
+          </div>
+        </div>
+      </article>
+    </li>
+  );
+}
+
+/**
+ * Dishes this phone already sent from the table during this sitting, so the
+ * next round is one tap. Not shown for collection, and not a loyalty list:
+ * it is this sitting only, and it goes when the table closes.
+ */
+function OrderAgain({ menu, canOrder, onChoose }: { menu: Menu; canOrder: boolean; onChoose: (item: MenuItem) => void }) {
+  const { t } = useI18n();
+  const seat = useSeat();
+  const dishes = useSitting(seat?.token ?? null);
+  const cards = dishes.flatMap((dish) => {
+    const item = menu.items.find((entry) => entry.number === dish.number && !entry.soldOut && !entry.notServed);
+    return item ? [{ dish, item }] : [];
+  });
+  if (!seat || cards.length === 0) return null;
+  return (
+    <section className="mb-4" aria-label={t("orderAgainRow")} data-testid="order-again">
+      <h3 className="type-section">{t("orderAgainRow")}</h3>
+      {/* Room round the cards for their shadows, which the scrolling row would cut. */}
+      <ul className="no-scrollbar -mx-4 mt-3 flex gap-3 overflow-x-auto px-4 pb-6">
+        {cards.map(({ dish, item }) => (
+          <AgainCard key={`${item.id}:${dish.options.join(".")}:${dish.addons.join(".")}`} item={item} dish={dish} menu={menu} canOrder={canOrder} onChoose={() => onChoose(item)} />
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+function AgainCard({
+  item,
+  dish,
+  menu,
+  canOrder,
+  onChoose,
+}: {
+  item: MenuItem;
+  dish: { number: number; options: string[]; addons: string[] };
+  menu: Menu;
+  canOrder: boolean;
+  onChoose: () => void;
+}) {
+  const { t } = useI18n();
+  const ordering = useOrderBasket();
+  const shown = useMenuNames()(item.nameEn, item.nameZh, refs.item(item.id));
+  const [failed, setFailed] = useState(false);
+  const photo = failed ? null : photoUrl(item.photo, "thumb");
+  // A drink has its cup here too, as it was taken (DAN-120).
+  const look = useMemo(() => (isDrinkBuilderItem(item) ? resolveDrinkVisual(item, dish.options) : null), [item, dish.options]);
+  const groups = item.options ?? [];
+  const asks = groups.length > 0 || extrasFor(item, menu.addons).some((addon) => !addon.required);
+  const plainAgain = dish.options.length === 0 && dish.addons.length === 0;
+  const price = menuPrice(item, t);
+  const addAgain = () => {
+    if (!canOrder) return;
+    if (asks && plainAgain) onChoose();
+    else ordering.add({ number: item.number, options: dish.options, addons: dish.addons }, 1);
+  };
+  return (
+    <li className="w-40 shrink-0" data-testid={`again-${item.number}`}>
+      <article className={`flex h-full flex-col card p-2 ${look ? "cup-card" : ""}`} style={look ? ({ "--drink": drinkTint(look) } as React.CSSProperties) : undefined}>
+        <div className={`relative ${look ? "cup-card__stage" : "aspect-[5/4] overflow-hidden rounded-tile bg-accent-tint"}`}>
+          {look ? (
+            <span className="cup-card__cup">
+              <CupPicture look={look} size="card" />
             </span>
-            <span className="pointer-events-auto relative z-10">{plus}</span>
+          ) : photo ? (
+            // eslint-disable-next-line @next/next/no-img-element -- sized by the cloud already
+            <img src={photo} alt="" className="size-full object-cover" onError={() => setFailed(true)} />
+          ) : (
+            <span className="grid size-full place-items-center font-display text-3xl tabular-nums text-accent-tint-ink">{item.number}</span>
+          )}
+        </div>
+        <div className="flex flex-1 flex-col px-2 pt-2.5">
+          <p className="font-display text-[0.9375rem] leading-tight" lang={shown.lang}>
+            {shown.primary}
+          </p>
+          {shown.secondary ? <p className={`mt-0.5 text-[0.8125rem] text-ink-soft ${secondaryZh(shown)}`}>{shown.secondary}</p> : null}
+          {listsAllergens(item) ? (
+            <p className="mt-1 flex items-center gap-1 text-[0.8125rem] leading-4 text-ink-soft" data-testid={`again-allergens-${item.number}`}>
+              <Info className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+              {t("allergens")}
+            </p>
+          ) : null}
+          <div className="mt-auto flex items-end justify-between gap-2 pt-2">
+            <span className="min-w-0 pb-2 font-display text-base leading-tight">{price}</span>
+            {canOrder ? (
+              <button type="button" aria-label={`${t("add")}: ${item.number} ${shown.primary}`} className="press -mr-2 grid size-control shrink-0 cursor-pointer place-items-center rounded-full bg-accent text-on-accent hover:bg-accent-deep" onClick={addAgain}>
+                <PlusIcon className="size-5" />
+              </button>
+            ) : null}
           </div>
         </div>
       </article>

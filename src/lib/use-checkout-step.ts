@@ -1,10 +1,12 @@
 "use client";
 
 import { useSyncExternalStore } from "react";
+import { STEPS, stepNamed } from "./checkout-steps";
+import { entryNow, goBackOver, goBackUnder, onceArrived, openNow, type EntryState } from "./history-back";
 
 /**
  * Where the checkout is, kept in the page's address after "#" (DAN-76):
- * `/checkout#details`, and on the shared host `/goldendragon/checkout#details`.
+ * `/checkout#pay`, and on the shared host `/goldendragon/checkout#pay`.
  *
  * Only what follows "#" is ever written, so the path stays whatever it is
  * (the shop's part included) and nothing is asked of the server: the proxy
@@ -38,52 +40,113 @@ function tell() {
   for (const listener of listeners) listener();
 }
 
+/** On the way back to the first step (`goBackToFirst`), with the bill over the menu: an address with no name yet is that step, and the bill stays up. */
+let toFirst = false;
+const shownName = () => read() || (toFirst ? STEPS[0] : "");
+
 /** The step the address names. The server cannot see it, so the first render has none. */
 export function useStepName(): string {
-  return useSyncExternalStore(subscribe, read, () => "");
+  return useSyncExternalStore(subscribe, shownName, () => "");
 }
 
-/** What a step's entry of the history remembers: the name the address had before it. */
-type Came = { danCameFrom?: unknown } | null;
+/** For the entry about to be added: how far back it has the first step, which beside the menu may have no name. Undefined when it is not known. */
+function entriesFromFirst(from: string, to: string): number | undefined {
+  if (to === STEPS[0]) return undefined;
+  if (from === "" || stepNamed(from) === STEPS[0]) return 1;
+  const { danFirst } = entryNow();
+  return danFirst && danFirst + 1;
+}
 
 /** Goes to a step, as a new entry of the history. Already there, nothing is added. */
 export function goToStep(id: string) {
-  const from = read();
-  if (from === id) return;
-  window.history.pushState({ danCameFrom: from }, "", `#${encodeURIComponent(id)}`);
+  onceArrived(() => {
+    const from = read();
+    if (from === id) return;
+    addStep(from, id);
+  });
+}
+
+function addStep(from: string, id: string) {
+  const danBill = (isStepName(from) ? (entryNow().danBill ?? 0) : 0) + 1;
+  window.history.pushState({ danCameFrom: from, danBill, danFirst: entriesFromFirst(from, id), ...openNow() } satisfies EntryState, "", `#${encodeURIComponent(id)}`);
   tell();
+}
+
+/**
+ * Goes back to the first step, over so many entries (`goBackUnder`). Beside
+ * the menu that step may have no name in the address, and with the bill over
+ * the menu no name means that it is down. A tablet turned from its side since
+ * then opens the bill there, as a tap on it does, so the step is seen and one
+ * Back from it still puts the bill down (DAN-211, text 28).
+ */
+function goBackToFirst(over: boolean, entries?: number) {
+  toFirst = over;
+  goBackUnder(entries, () => {
+    toFirst = false;
+    if (over && read() === "") addStep("", STEPS[0]);
+  });
 }
 
 /** Renames this entry of the history, when the step shown is not the one the address asked for. */
 export function replaceStep(id: string) {
-  window.history.replaceState({ danCameFrom: (window.history.state as Came)?.danCameFrom }, "", `#${encodeURIComponent(id)}`);
+  window.history.replaceState(entryNow(), "", `#${encodeURIComponent(id)}`);
   tell();
 }
 
 /**
  * The page's own "Back": to the step before. When that is where this entry
  * was come from, it is the browser's back itself, so the two buttons agree
- * and forward still works. `first`: the step before is the first, which the
- * address may name with nothing after "#".
+ * and forward still works. The search open over this step stays open (DAN-211,
+ * text 30). `first`: the step before is the first, which the address may name
+ * with nothing after "#". `over`: the bill is over the menu now, not beside it.
  */
-export function backToStep(id: string, first: boolean) {
-  const came = (window.history.state as Came)?.danCameFrom;
-  if (came === id || (first && came === "")) window.history.back();
-  else goToStep(id);
+export function backToStep(id: string, first: boolean, over: boolean) {
+  onceArrived(() => {
+    const came = entryNow().danCameFrom;
+    if (first && (came === id || came === "")) goBackToFirst(over);
+    else if (came === id) goBackUnder();
+    else goToStep(id);
+  });
 }
 
-/** The bill is closed (DAN-101): no step after "#". This entry of the history is renamed, so nothing is added. */
+/**
+ * Back to the first step from any later one, in one go: "Change", beside
+ * collection or delivery (DAN-211, text 28). It goes back over the steps, as
+ * the page's own Back does, so that the next Back does not lead forward again.
+ * `over`: as for `backToStep`.
+ */
+export function backToFirst(over: boolean) {
+  onceArrived(() => {
+    const { danFirst } = entryNow();
+    if (danFirst) goBackToFirst(over, danFirst);
+    else goToStep(STEPS[0]);
+  });
+}
+
+/** The bill is closed (DAN-101): no step after "#". This entry of the history is renamed, so nothing is added, and is the menu's own from then on. */
 export function clearStep() {
-  window.history.replaceState({ danCameFrom: (window.history.state as Came)?.danCameFrom }, "", window.location.pathname + window.location.search);
+  window.history.replaceState({ ...entryNow(), danBill: undefined, danFirst: undefined, danOwn: undefined, danOver: undefined }, "", window.location.pathname + window.location.search);
   tell();
 }
 
 /** Whether the address names a step of the checkout, so the bill is up (DAN-101). */
 export function isStepName(name: string): boolean {
-  return /^(order|way|details|pay|check-[^\s]+)$/.test(name);
+  return stepNamed(name) !== null;
 }
 
-/** Where this entry of the history was come from: "" when the bill was opened from the menu. */
-export function cameFrom(): unknown {
-  return (window.history.state as Came)?.danCameFrom;
+/**
+ * The bill is put down, from any of its steps (DAN-211, text 30): back over
+ * every entry it added, so that a later Back does not open it again. Opened by
+ * the address itself (`/checkout`), the entry under those is the bill's too,
+ * and is renamed.
+ */
+export function putDown() {
+  onceArrived(() => {
+    if (!isStepName(read())) return;
+    const entries = entryNow().danBill ?? 0;
+    if (entries === 0) return clearStep();
+    goBackOver(entries, () => {
+      if (isStepName(read())) clearStep();
+    });
+  });
 }

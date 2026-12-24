@@ -2,13 +2,17 @@
 
 import { ExternalLink } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useEffect, useSyncExternalStore } from "react";
-import { useI18n } from "@/lib/i18n";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { ApiError } from "@/lib/api";
+import { clearAnswers } from "@/lib/checkout-answers";
+import { errorKey, useI18n } from "@/lib/i18n";
 import { forgetLatestOrder } from "@/lib/placed";
 import { addressNameOf, demoDashboardUrl, placeOf, sitePath } from "@/lib/site";
 import { writeLocal } from "@/lib/storage";
+import { joinDemoTable, setSeat } from "@/lib/table";
+import { pillClass } from "./button-style";
 import { BACK } from "./page-transition";
-import { Button } from "./ui";
+import { Button, LinkButton, Notice } from "./ui";
 
 /**
  * A demo shop's own pieces (DAN-110): the strip that says it is a demo, and
@@ -38,8 +42,15 @@ function useStartAgain() {
   return () => {
     writeLocal({ basket: [] });
     forgetLatestOrder();
+    clearAnswers();
     router.push(sitePath("/"), { transitionTypes: BACK });
   };
+}
+
+/** The word Demo, where the page speaks for the demo and not for the shop. */
+function DemoTag() {
+  const { t } = useI18n();
+  return <span className="shrink-0 rounded-small bg-ink px-2.5 font-display text-[0.8125rem] leading-6 text-paper">{t("demoTitle")}</span>;
 }
 
 /** Above the bar on every page of a demo shop: it is a demo, no card is charged, and orders go after two hours. */
@@ -49,15 +60,53 @@ export function DemoRibbon() {
   useEffect(forgetOldDemoOrders, []);
   return (
     <div className="bg-ink text-paper" data-testid="demo-ribbon">
-      <div className="mx-auto flex max-w-shop items-center justify-between gap-3 px-4 py-1.5 text-[0.8125rem]">
+      <div className="mx-auto flex max-w-shop items-center justify-between gap-3 px-clear-4 py-1.5 text-[0.8125rem]">
         <p className="flex min-w-0 items-center gap-2">
-          <span className="shrink-0 rounded-full bg-accent px-2 py-0.5 text-[0.7rem] font-bold tracking-wide text-on-accent uppercase">{t("demoTitle")}</span>
+          <span className="shrink-0 rounded-small bg-card px-2.5 font-display text-[0.8125rem] leading-6 text-ink">{t("demoTitle")}</span>
           <span className="truncate opacity-90">{t("demoRibbon")}</span>
         </p>
-        <button type="button" className="press shrink-0 cursor-pointer rounded-full px-2 py-1 font-medium underline decoration-1 underline-offset-4" onClick={again} data-testid="demo-start-again">
+        <button type="button" className="press relative shrink-0 cursor-pointer rounded-full px-2 py-1 font-medium underline decoration-1 underline-offset-4 after:absolute after:inset-x-0 after:-inset-y-2" onClick={again} data-testid="demo-start-again">
           {t("demoStartAgain")}
         </button>
       </div>
+    </div>
+  );
+}
+
+/**
+ * On the menu of a demo with table service, for a phone that is not at a
+ * table (RK, 17 Dec 2026): a demo has no card to scan, so the cloud seats
+ * the visitor at a table nobody is at, and they order from it as a guest
+ * would. When every table is taken, it says so.
+ */
+export function DemoTable() {
+  const { t } = useI18n();
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const sit = () => {
+    setBusy(true);
+    setProblem(null);
+    joinDemoTable().then(setSeat, (error: unknown) => {
+      setProblem(error instanceof ApiError ? error.code : "error");
+      setBusy(false);
+    });
+  };
+  return (
+    <div className="mb-4 space-y-3 card p-5" data-testid="demo-table">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <p className="flex flex-wrap items-start gap-x-2.5 gap-y-1 leading-6">
+          <DemoTag />
+          <span className="min-w-0 flex-1 basis-52">{t("demoTableHint")}</span>
+        </p>
+        <Button className="shrink-0" onClick={sit} disabled={busy} data-testid="demo-table-sit">
+          {t("demoTableSit")}
+        </Button>
+      </div>
+      {problem ? (
+        <Notice tone="warn" data-testid="demo-table-problem" data-code={problem}>
+          {t(errorKey(problem))}
+        </Notice>
+      ) : null}
     </div>
   );
 }
@@ -90,10 +139,11 @@ export function DemoNote() {
   const again = useStartAgain();
   const dashboard = useDemoDashboard();
   return (
-    <div className="flex flex-col gap-3 rounded-card border border-dashed border-rule bg-card px-4 py-3" data-testid="demo-note">
-      <p className="flex items-start gap-2 type-hint text-ink-soft">
-        <span className="mt-px shrink-0 rounded-full bg-ink px-2 py-0.5 text-[0.7rem] font-bold tracking-wide text-paper uppercase">{t("demoTitle")}</span>
-        <span>{t(dashboard ? "demoSeeAsShop" : "demoMoves")}</span>
+    <div className="flex flex-col gap-3 rounded-panel bg-tint-1 p-5" data-testid="demo-note">
+      {/* The words sit beside the tag, or under it where that leaves them too narrow a column. */}
+      <p className="flex flex-wrap items-start gap-x-2.5 gap-y-1 type-hint text-ink-soft">
+        <DemoTag />
+        <span className="min-w-0 flex-1 basis-52 pt-0.5">{t(dashboard ? "demoSeeAsShop" : "demoMoves")}</span>
       </p>
       <div className="flex flex-wrap items-center gap-2">
         {dashboard ? (
@@ -101,7 +151,7 @@ export function DemoNote() {
             href={dashboard}
             target="_blank"
             rel="noopener noreferrer"
-            className="press inline-flex min-h-control items-center justify-center gap-2 rounded-full border border-rule bg-card px-4 text-center font-display text-sm leading-none text-ink hover:bg-card-tint"
+            className={pillClass()}
             data-testid="demo-dashboard"
           >
             {t("demoOpenDashboard")}
@@ -109,9 +159,7 @@ export function DemoNote() {
             <span className="sr-only">{` (${t("demoNewTab")})`}</span>
           </a>
         ) : null}
-        <Button variant="ghost" className="min-h-control px-3 text-sm" onClick={again}>
-          {t("demoStartAgain")}
-        </Button>
+        <LinkButton onClick={again}>{t("demoStartAgain")}</LinkButton>
       </div>
     </div>
   );

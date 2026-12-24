@@ -42,6 +42,18 @@ export function countOf(basket: Basket, number: number): number {
   return basket.filter((entry) => entry.number === number).reduce((sum, entry) => sum + entry.qty, 0);
 }
 
+/**
+ * The one plain line of a dish, when the card can change its quantity itself:
+ * no options, no extras, and a single line on the bill. Null when the dish
+ * asks how it is taken, or is on the bill more than one way.
+ */
+export function plainLineOf(basket: Basket, number: number): BasketEntry | null {
+  const lines = basket.filter((entry) => entry.number === number);
+  if (lines.length !== 1) return null;
+  const line = lines[0];
+  return line.options.length === 0 && line.addons.length === 0 ? line : null;
+}
+
 export type BasketLine = {
   key: string;
   /** The line as it is kept in the basket, for adding to it and taking from it. */
@@ -62,6 +74,32 @@ export type BasketLine = {
  */
 export function firstChoices(item: MenuItem): string[] {
   return (item.options ?? []).filter((group) => group.kind === "one" && group.choices.length > 0).map((group) => group.choices[0].id);
+}
+
+/**
+ * The price a dish has on the menu (DAN-211, text 30): the least it can be had
+ * for. Its own price and, for each group where one must be chosen, the
+ * cheapest choice, also one that takes money off. `from`: the choices of such
+ * a group differ in price, so it can cost more.
+ */
+export function leastPrice(item: Pick<MenuItem, "pricePence" | "options">): { pence: number; from: boolean } {
+  const prices = (item.options ?? []).filter((group) => group.kind === "one" && group.choices.length > 0).map((group) => group.choices.map((choice) => choice.pricePence));
+  return {
+    pence: prices.reduce((sum, each) => sum + Math.min(...each), item.pricePence),
+    from: prices.some((each) => each.some((price) => price !== each[0])),
+  };
+}
+
+/**
+ * One of a dish with its extras (DAN-211, text 30): the ones ticked, and the
+ * ones the shop always includes. As at the shop, money off stops at nothing.
+ * Null once one that applies is a percentage: what that comes to is the
+ * shop's to work out.
+ */
+export function unitWithExtras(unitPence: number, dishAddons: Addon[], ticked: string[]): number | null {
+  const applied = dishAddons.filter((addon) => addon.required || ticked.includes(addon.id));
+  if (applied.some((addon) => addon.kind === "percent")) return null;
+  return applied.reduce((sum, addon) => Math.max(0, sum + addon.value), unitPence);
 }
 
 /** The choices of a dish that the ids name, or null when they do not fit the dish as it is now. */
@@ -90,13 +128,14 @@ export function extrasFor(item: Pick<MenuItem, "id" | "categoryId">, shopAddons:
 
 /**
  * The basket against the menu as it is now. A line is left out when its dish
- * has gone or sold out, or when what was chosen no longer fits it (the owner
- * changed its options since): the shop would refuse it.
+ * has gone, sold out or is not served at this time of day (DAN-166), or when
+ * what was chosen no longer fits it (the owner changed its options since):
+ * the shop would refuse it.
  */
 export function lines(basket: Basket, items: MenuItem[], shopAddons: Addon[] = []): BasketLine[] {
   return basket.flatMap((entry) => {
     const item = items.find((candidate) => candidate.number === entry.number);
-    if (!item || item.soldOut || entry.qty < 1) return [];
+    if (!item || item.soldOut || item.notServed || entry.qty < 1) return [];
     // An extra this dish no longer has (the owner moved or removed it) leaves the line out, as the shop would refuse it.
     const forDish = extrasFor(item, shopAddons);
     const choices = choicesFor(item, entry.options);
@@ -126,6 +165,15 @@ export function count(basketLines: BasketLine[]): number {
  */
 export function total(basketLines: BasketLine[]): number {
   return basketLines.reduce((sum, line) => sum + line.unitPence * line.qty, 0);
+}
+
+/**
+ * Whether an item's card carries the small "Allergens" mark (DAN-114, back
+ * with DAN-188): it lists an allergen of its own, or a choice it can be taken
+ * with brings one. What they are is on the item's sheet and at the checkout.
+ */
+export function listsAllergens(item: MenuItem): boolean {
+  return item.allergens.length > 0 || (item.options ?? []).some((group) => group.choices.some((choice) => choice.allergens.length > 0));
 }
 
 /** Every allergen in the order: the dishes, the dishes of a set meal, and the choices taken. */

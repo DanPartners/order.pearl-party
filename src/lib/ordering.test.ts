@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canSkipDetails, deliveryFeeFor, offerFor, payWaysFor, payWaysOffered, postcodeLooksRight } from "./ordering";
+import { deliveryFeeFor, detailProblems, detailsOptional, offerFor, paidBeforeStart, payWaysFor, postcodeLooksRight, takesSquare, takesStripe } from "./ordering";
 import type { Ordering } from "./types";
 
 const basic: Ordering = {
@@ -86,6 +86,18 @@ describe("ways to pay", () => {
   });
 });
 
+describe("when an order to pay at the counter is paid (DAN-239)", () => {
+  it("is before the shop starts it, but for a table where the owner has tables pay at the end", () => {
+    const atEnd = { ...basic, tablePaysAtEnd: true };
+    expect(paidBeforeStart(atEnd, "eat_in")).toBe(false);
+    expect(paidBeforeStart(atEnd, "collection")).toBe(true);
+    expect(paidBeforeStart(atEnd, "delivery")).toBe(true);
+    expect(paidBeforeStart({ ...basic, tablePaysAtEnd: false }, "eat_in")).toBe(true);
+    // A cloud from before the choice has every order paid first.
+    expect(paidBeforeStart(basic, "eat_in")).toBe(true);
+  });
+});
+
 describe("the delivery fee shown at checkout", () => {
   const uber = { ...basic, delivery: true, deliveryQuoted: true, deliveryFeePence: null, deliveryMinimumPence: 1000, deliveryFreeOverPence: 3000 };
   it("is the shop's fixed fee when it delivers itself", () => {
@@ -101,23 +113,63 @@ describe("the delivery fee shown at checkout", () => {
   });
 });
 
-describe("skipping your details (DAN-117)", () => {
-  it("is for collection and table orders that can be paid when placed: by card or bank transfer", () => {
-    expect(canSkipDetails("collection", ["card", "at_shop"])).toBe(true);
-    expect(canSkipDetails("eat_in", ["at_shop", "card"])).toBe(true);
-    expect(canSkipDetails("collection", ["at_shop", "bank_transfer"])).toBe(true);
+describe("an order that may go without your details (DAN-117, DAN-165)", () => {
+  it("is for a table order whatever the way to pay: it is brought to the table", () => {
+    expect(detailsOptional("eat_in", "at_shop")).toBe(true);
+    expect(detailsOptional("eat_in", "card")).toBe(true);
+    expect(detailsOptional("eat_in", "bank_transfer")).toBe(true);
   });
 
-  it("is never for a delivery, a shop taking payment in person only, or no way yet", () => {
-    expect(canSkipDetails("delivery", ["card", "bank_transfer"])).toBe(false);
-    expect(canSkipDetails("collection", ["at_shop"])).toBe(false);
-    expect(canSkipDetails("eat_in", [])).toBe(false);
-    expect(canSkipDetails(null, ["card"])).toBe(false);
+  it("is for collection paid when it is placed: by card or bank transfer", () => {
+    expect(detailsOptional("collection", "card")).toBe(true);
+    expect(detailsOptional("collection", "bank_transfer")).toBe(true);
   });
 
-  it("leaves only the ways paid when placed, and every way otherwise", () => {
-    expect(payWaysOffered(["card", "at_shop", "bank_transfer"], true)).toEqual(["card", "bank_transfer"]);
-    expect(payWaysOffered(["at_shop", "card"], true)).toEqual(["card"]);
-    expect(payWaysOffered(["card", "at_shop", "bank_transfer"], false)).toEqual(["card", "at_shop", "bank_transfer"]);
+  it("is never for pay on collection, a delivery, or before the way is known", () => {
+    expect(detailsOptional("collection", "at_shop")).toBe(false);
+    expect(detailsOptional("collection", null)).toBe(false);
+    for (const pay of ["card", "at_shop", "bank_transfer"] as const) expect(detailsOptional("delivery", pay), pay).toBe(false);
+    expect(detailsOptional(null, "card")).toBe(false);
+  });
+});
+
+describe("the customer's name and phone, checked before they go (DAN-165)", () => {
+  it("takes a name and a phone the shop can call, as the cloud does", () => {
+    expect(detailProblems("Sam", "07700 900123")).toEqual([]);
+    expect(detailProblems("  Sam  ", "+44 7700 900123")).toEqual([]);
+  });
+
+  it("says which is missing or will not do", () => {
+    expect(detailProblems("", "")).toEqual(["name", "phone"]);
+    expect(detailProblems("   ", "07700 900123")).toEqual(["name"]);
+    expect(detailProblems("Sam", "123456")).toEqual(["phone"]);
+    expect(detailProblems("Sam", "1234567890123456")).toEqual(["phone"]);
+    expect(detailProblems("Sam", "1234567")).toEqual([]);
+  });
+});
+
+describe("whose cards go through Stripe, and see Stripe's own ways to pay (DAN-242)", () => {
+  const shop = { demo: false, stripePublishableKey: "pk_test_1", squareApplicationId: null, squareLocationId: null };
+
+  it("is a shop with Stripe connected", () => {
+    expect(takesStripe(shop)).toBe(true);
+    expect(takesStripe({ ...shop, stripePublishableKey: null })).toBe(false);
+  });
+
+  it("is not a Square shop, even where the cloud still names a Stripe key", () => {
+    expect(takesStripe({ ...shop, squareApplicationId: "sq0idp-1", squareLocationId: "L1" })).toBe(false);
+  });
+
+  it("is never a demo, whose card is pretend", () => {
+    expect(takesStripe({ ...shop, demo: true })).toBe(false);
+  });
+
+  it("is on Square where the shop's account and its place there are both known (DAN-98), and never both", () => {
+    const square = { ...shop, squareApplicationId: "sq0idp-1", squareLocationId: "L1" };
+    expect(takesSquare(square)).toBe(true);
+    expect(takesStripe(square)).toBe(false);
+    expect(takesSquare(shop)).toBe(false);
+    expect(takesSquare({ ...square, squareLocationId: null })).toBe(false);
+    expect(takesSquare({ ...square, demo: true })).toBe(false);
   });
 });

@@ -1,15 +1,18 @@
 "use client";
 
+import { Check, Copy, Landmark } from "lucide-react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { isToken, loadOrder } from "@/lib/api";
+import { isToken, photoUrl } from "@/lib/api";
+import { bankCopyText, copyToClipboard, type BankField } from "@/lib/bank";
 import { paidAtShop, toPayAtCounter } from "@/lib/bill";
 import { cupProgress, orderDrinks } from "@/lib/drink-visuals";
-import { followOrder } from "@/lib/follow";
+import { askUntilPaid, followOrder } from "@/lib/follow";
 import { formatPence, formatTime, orderLabel } from "@/lib/format";
 import { errorKey, useI18n, type CopyKey } from "@/lib/i18n";
 import type { LiveStatus } from "@/lib/live";
+import { paidBeforeStart } from "@/lib/ordering";
 import { useSitePath } from "@/lib/use-site-path";
 import type { Menu, OrderWait, PublicOrder, Shop } from "@/lib/types";
 import { dropHanded, forgetLatest, handedOrder, isOver, noteLatest, PLACED_KEY } from "@/lib/placed";
@@ -18,12 +21,16 @@ import { Collapse } from "@/stageshow/kit/motion/Collapse";
 import { Roll } from "@/stageshow/kit/motion/Roll";
 import { States } from "@/stageshow/kit/motion/States";
 import { Bill } from "./bill";
+import { buttonClass } from "./button-style";
 import { DemoNote } from "./demo";
+import { MyDetails } from "./my-details";
+import { CallShop, NoAnswer } from "./no-answer";
+import { NotifyMe } from "./notify-me";
 import { OrderCups } from "./order-cups";
 import { BACK } from "./page-transition";
 import { PayStep } from "./pay";
 import { ShopFrame } from "./shop-frame";
-import { ArrowIcon, Hint, Kicker, Notice, TickIcon } from "./ui";
+import { ArrowIcon, Hint, IconButton, Notice } from "./ui";
 import { Words } from "./words";
 
 const STEPS: { status: PublicOrder["status"]; label: CopyKey }[] = [
@@ -64,24 +71,29 @@ const DELIVERY_LABELS: Partial<Record<CopyKey, CopyKey>> = {
 };
 
 export function OrderStatusScreen() {
-  return <ShopFrame>{(shop, menu) => <OrderStatus shop={shop} menu={menu} />}</ShopFrame>;
+  return <ShopFrame page="yourOrder">{(shop, menu) => <OrderStatus shop={shop} menu={menu} />}</ShopFrame>;
 }
 
 /** The page marks itself, so the bill lifting off it knows it is there (`liftSlip`). */
 const HERE = { [ORDER_PAGE]: "" };
 
 /**
- * Follows one order live over the shop's WebSocket channel, a demo shop's
- * too (DAN-110). The first message is the order as it is now; each later one
- * is a change. Come to from the bill, it starts from the order the bill
- * handed over, so it is whole from its first frame (DAN-114).
+ * Follows one order (`followOrder`): live over the shop's WebSocket channel,
+ * a demo shop's too (DAN-110), and by asking the shop while that is not open
+ * (DAN-259). It is told the order as it is now first, then each change. Come
+ * to from the bill, it starts from the order the bill handed over, so it is
+ * whole from its first frame (DAN-114).
  *
  * What comes and goes as the order moves on (the Ready banner, how to pay,
  * the wait, the demo's note) opens and closes its own space, so the page
  * never jumps; the words and the figures hand over in place.
  *
+ * The order's own card is the card sheet's (RK, 22 Dec 2026, DAN-191): the
+ * food in its own photo, the number, what is happening, four bars that fill
+ * as it moves along, and one tile for the wait.
+ *
  * An order with drinks the site can draw has their cups at its head
- * (DAN-120), as far along as the order is.
+ * (DAN-120), as far along as the order is, in place of the photo.
  */
 function OrderStatus({ shop, menu }: { shop: Shop; menu: Menu }) {
   const { t, locale } = useI18n();
@@ -91,10 +103,10 @@ function OrderStatus({ shop, menu }: { shop: Shop; menu: Menu }) {
   const [order, setOrder] = useState<PublicOrder | null>(() => handedOrder(token));
   const [problem, setProblem] = useState<string | null>(isToken(token) ? null : "not_found");
   const [connection, setConnection] = useState<LiveStatus>("connecting");
+  const [noAnswer, setNoAnswer] = useState(false);
   const lastStatus = useRef<PublicOrder["status"] | null>(null);
   // Whether it was still to pay at the counter: the phone buzzes once the shop marks it Paid (DAN-118).
   const wasToPay = useRef<boolean | null>(null);
-
   const lines = order?.lines;
   const drinks = useMemo(() => orderDrinks(menu.items, lines ?? []), [menu.items, lines]);
 
@@ -103,6 +115,10 @@ function OrderStatus({ shop, menu }: { shop: Shop; menu: Menu }) {
 
   useEffect(() => {
     if (!isToken(token)) return;
+    // Back from the bank's own page (3-D Secure), where the payment was made: as after any payment, the shop is asked
+    // until it has it (DAN-259). Stripe names the payment in the address, and says when it failed.
+    const back = new URLSearchParams(window.location.search);
+    if (back.has("payment_intent") && back.get("redirect_status") !== "failed") askUntilPaid(token);
     return followOrder(token, {
       onData: ({ order: next }) => {
         const was = lastStatus.current;
@@ -139,6 +155,7 @@ function OrderStatus({ shop, menu }: { shop: Shop; menu: Menu }) {
         setProblem(null);
       },
       onStatus: setConnection,
+      onNoAnswer: setNoAnswer,
       onRefused: (code) => setProblem(code),
     });
   }, [token]);
@@ -156,12 +173,22 @@ function OrderStatus({ shop, menu }: { shop: Shop; menu: Menu }) {
 
   if (problem) {
     return (
-      <div className="arrive mx-auto max-w-read space-y-stack rounded-sheet border border-rule bg-card p-6 text-center" data-testid="order-problem" {...HERE}>
+      <div className="arrive mx-auto card max-w-read space-y-stack p-6 text-center" data-testid="order-problem" {...HERE}>
         <p className="type-sub">{t(errorKey(problem))}</p>
-        <Link href={path("/")} prefetch={false} transitionTypes={BACK} className="press inline-flex min-h-12 items-center gap-2 rounded-full bg-accent px-6 font-display text-on-accent hover:bg-accent-deep">
+        <Link href={path("/")} prefetch={false} transitionTypes={BACK} className={buttonClass("accent")}>
           {t("orderAgain")}
           <ArrowIcon />
         </Link>
+      </div>
+    );
+  }
+  if (!order && noAnswer) {
+    return (
+      <div className="arrive mx-auto card max-w-read space-y-stack p-6 text-center" data-testid="order-no-answer" {...HERE}>
+        <p className="type-sub" role="status">
+          {t("orderNoAnswer")}
+        </p>
+        {shop.phone ? <CallShop phone={shop.phone} /> : null}
       </div>
     );
   }
@@ -171,8 +198,8 @@ function OrderStatus({ shop, menu }: { shop: Shop; menu: Menu }) {
         <p className="sr-only" role="status">
           {t("checking")}
         </p>
-        <div aria-hidden className="shimmer h-56 rounded-sheet" />
-        <div aria-hidden className="shimmer h-40 rounded-sheet" />
+        <div aria-hidden className="shimmer h-44 rounded-panel" />
+        <div aria-hidden className="shimmer h-64 rounded-panel" />
       </div>
     );
   }
@@ -181,19 +208,37 @@ function OrderStatus({ shop, menu }: { shop: Shop; menu: Menu }) {
   const atTable = order.fulfilment === "eat_in";
   const delivering = order.fulfilment === "delivery";
   const say = (key: CopyKey) => t((atTable && TABLE_LABELS[key]) || (delivering && DELIVERY_LABELS[key]) || key);
-  // Sent to pay at the counter, not yet marked Paid (DAN-118): what to do now, at the top.
+  // Sent to pay at the counter, not yet marked Paid (DAN-118): the order's card says what to pay, and whether the shop
+  // starts it first (DAN-239).
   const counter = toPayAtCounter(order);
+  const payFirst = paidBeforeStart(shop.ordering, order.fulfilment);
   // A demo's card order is paid when it is sent (DAN-110): it never waits here, and Stripe is never loaded for it.
-  const paying = order.status === "awaiting_payment" && Boolean(order.clientSecret) && !shop.demo && Boolean(shop.stripePublishableKey);
+  const paying =
+    order.status === "awaiting_payment" &&
+    !shop.demo &&
+    ((Boolean(order.clientSecret) && Boolean(shop.stripePublishableKey)) || (Boolean(order.squarePayment) && Boolean(shop.squareApplicationId) && Boolean(shop.squareLocationId)));
   const ready = order.status === "ready";
   const over = order.status === "expired" || order.status === "completed" || order.status === "rejected" || order.status === "cancelled";
   const waiting = order.status === "new" || order.status === "preparing";
   const bank = order.status === "awaiting_payment" ? order.bankTransfer : null;
   const refund = order.status === "cancelled" && order.payment.method === "card" && order.payment.status === "paid";
+  // Turned down, cancelled, or a transfer the shop never saw: the one thing left to do is ask the shop (RK, 21 Dec 2026).
+  const callable = (order.status === "cancelled" || order.status === "rejected") && Boolean(shop.phone);
+  // The food in the order's own card: the first item on it with a photo. An item off the menu since has none.
+  const photo = order.lines.map((line) => photoUrl(menu.items.find((item) => item.number === line.number)?.photo, "thumb")).find(Boolean) ?? null;
   // The order's drinks, as far along as it is. An order that came to nothing shows none.
   const progress = drinks.length > 0 ? cupProgress(order.status) : null;
   return (
     <div className="mx-auto max-w-read pb-10" data-testid="order-status" data-status={order.status} data-payment={order.payment.status} {...HERE}>
+      {/* The shop cannot be asked: what is under this is what it said last (DAN-259). */}
+      <Collapse open={noAnswer && !over} className="grid-cols-1">
+        {noAnswer && !over ? (
+          <div className="pb-4">
+            <NoAnswer shop={shop} />
+          </div>
+        ) : null}
+      </Collapse>
+
       {/* Ready: the banner drops in from above and the page moves down under it; collected, its space closes again. */}
       <Collapse open={ready && !delivering} reveal="drop" className="grid-cols-1">
         {ready && !delivering ? (
@@ -206,120 +251,119 @@ function OrderStatus({ shop, menu }: { shop: Shop; menu: Menu }) {
       <Collapse open={paying} className="grid-cols-1">
         {paying ? (
           <div className="pb-4">
-            <section className="space-y-4 rounded-sheet border border-rule bg-card p-5" aria-labelledby="pay-title">
-              <div className="text-center">
-                <p id="pay-title" className="type-label text-ink-soft">
-                  {t("payNow")}
-                </p>
-                <p className="mt-1 font-display text-5xl font-extrabold tracking-tight tabular-nums">{formatPence(order.totalPence)}</p>
-                <p className="mt-1 type-hint text-ink-soft">{t("payToSend")}</p>
-                {order.payBy ? (
-                  <Hint className="mt-0.5">
-                    {t("payBy")} {formatTime(order.payBy, locale)}
-                  </Hint>
-                ) : null}
+            <section className="space-y-4 card p-5" aria-labelledby="pay-title">
+              <div className="flex items-start justify-between gap-4">
+                <div className="min-w-0">
+                  <h2 id="pay-title" className="type-section">
+                    {t("payNow")}
+                  </h2>
+                  <Hint className="mt-0.5">{t("payToSend")}</Hint>
+                  {order.payBy ? (
+                    <Hint>
+                      {t("payBy")} {formatTime(order.payBy, locale)}
+                    </Hint>
+                  ) : null}
+                </div>
+                <p className="shrink-0 type-figure">{formatPence(order.totalPence)}</p>
               </div>
               {/* Paying later, from the order's own page: the same as on the bill (DAN-101). */}
-              {/* Ask the cloud to check with Stripe now; the live channel then brings the result. */}
-              <PayStep shop={shop} order={order} token={token} onPaid={() => void loadOrder(token).then(setOrder).catch(() => undefined)} />
+              <PayStep shop={shop} order={order} token={token} onPaid={() => askUntilPaid(token)} />
             </section>
           </div>
         ) : null}
       </Collapse>
 
-      {/* Still to pay at the counter: what to do now. Marked paid by the shop, its space closes and the bill below says how it was paid. */}
-      <Collapse open={counter} className="grid-cols-1">
-        {counter ? (
-          <div className="pb-4">
-            <section className="rounded-sheet border border-rule bg-card p-5 text-center" aria-labelledby="counter-title" data-testid="pay-at-counter">
-              <p id="counter-title" className="type-label text-ink-soft">
-                {t("payAtCounter")}
-              </p>
-              <p className="mt-1 font-display text-5xl font-extrabold tracking-tight tabular-nums">{formatPence(order.totalPence)}</p>
-              <p className="mt-2 type-sub" data-testid="counter-next">
-                {t("counterNext")}
-              </p>
-              <Hint className="mt-1">{t("counterNextHint")}</Hint>
-            </section>
-          </div>
-        ) : null}
-      </Collapse>
-
-      <section className="arrive rounded-sheet border border-rule bg-card p-5" aria-label={t("orderTitle")}>
+      {/* A tile at the card's foot sits 8px inside it, so its corners follow the card's. */}
+      <section className={`arrive card p-5 transition-[padding] duration-300 ease-(--ease-open) ${(waiting && order.wait) || delivering ? "pb-2" : ""}`} aria-label={t("orderTitle")}>
         <Collapse open={progress !== null} className="grid-cols-1">
           {progress !== null ? <OrderCups drinks={drinks} progress={progress} /> : null}
         </Collapse>
-        <div className="flex items-start justify-between gap-4">
-          <div className="min-w-0">
-            <Kicker>{t("orderNumber")}</Kicker>
-            {/* The number is the one big figure here. It is given when the order reaches the shop: at once, or once it is
-                paid. Until then its place says so, and the number takes that place when it comes. */}
-            <p className="mt-1 font-display font-extrabold tracking-tight tabular-nums">
-              <States
-                align="start"
-                value={order.number != null ? "number" : "waiting"}
-                states={{
-                  waiting: (
-                    <span className="text-2xl leading-tight text-ink-soft" data-testid={order.number == null ? "order-number" : undefined}>
-                      {/* Unpaid, the number waits for the payment. An order never paid (expired, or a transfer not received) has none. */}
-                      {t(order.status === "awaiting_payment" ? "awaitingNumber" : "noNumber")}
-                    </span>
-                  ),
-                  // Its room is kept while it is awaited, so nothing under it moves when it comes.
-                  number: (
-                    <span className="text-6xl leading-none" data-testid={order.number != null ? "order-number" : undefined}>
-                      {order.number != null ? orderLabel(order.number) : "#"}
-                    </span>
-                  ),
-                }}
-              />
+        <div className="flex items-start gap-3.5">
+          {progress === null ? <Food photo={photo} status={order.status} /> : null}
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center justify-between gap-x-3">
+              {/* The number is the one big figure here. It is given when the order reaches the shop: at once, or once it is
+                  paid. Until then its place says so, and the number takes that place when it comes. */}
+              <p className="min-w-0">
+                <span className="sr-only">{t("orderNumber")} </span>
+                <States
+                  align="start"
+                  value={order.number != null ? "number" : "waiting"}
+                  states={{
+                    waiting: (
+                      <span className="type-sub text-ink-soft" data-testid={order.number == null ? "order-number" : undefined}>
+                        {/* Unpaid, the number waits for the payment. An order never paid (expired, or a transfer not received) has none. */}
+                        {t(order.status === "awaiting_payment" ? "awaitingNumber" : "noNumber")}
+                      </span>
+                    ),
+                    // Its room is kept while it is awaited, so nothing under it moves when it comes.
+                    number: (
+                      <span className="type-figure" data-testid={order.number != null ? "order-number" : undefined}>
+                        {order.number != null ? orderLabel(order.number) : "#"}
+                      </span>
+                    ),
+                  }}
+                />
+              </p>
+              {/* Followed live while there is something to wait for; once the order is over the mark fades. */}
+              <span className={`inline-flex shrink-0 items-center gap-1.5 type-hint text-ink-soft transition-opacity duration-300 ${over ? "opacity-0" : ""}`} aria-hidden={over || undefined}>
+                <span className={`live-dot transition-colors duration-300 ${connection === "live" ? "text-ok" : "text-ink-soft/50"}`} aria-hidden />
+                <Roll variant="fade">{connection === "live" ? t("liveNow") : t("checking")}</Roll>
+              </span>
+            </div>
+            <p className="mt-1 text-[1.0625rem] leading-snug">
+              <Words value={counter && payFirst && order.status === "new" ? "statusToPay" : order.status === "cancelled" && order.rejected ? "statusTurnedDown" : STATUS_COPY[order.status]} ahead={AHEAD} say={say} testId="order-message" />
             </p>
+            {atTable && order.table ? (
+              <p className="mt-0.5 text-ink-soft" data-testid="order-table">
+                {t("eatInAt")} {order.table}
+              </p>
+            ) : null}
           </div>
-          {/* Followed live while there is something to wait for; once the order is over the mark fades. */}
-          <span
-            className={`mt-1 inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold transition-[opacity,background-color,color] duration-300 ${connection === "live" ? "bg-ok/10 text-ok" : "bg-paper-deep text-ink-soft"} ${over ? "opacity-0" : ""}`}
-            aria-hidden={over || undefined}
-          >
-            <span className={connection === "live" ? "live-dot" : "inline-block size-2 rounded-full bg-current opacity-60"} aria-hidden />
-            <Roll variant="fade">{connection === "live" ? t("liveNow") : t("checking")}</Roll>
-          </span>
         </div>
-        <p className="mt-3 text-lg leading-snug">
-          <Words value={counter && order.status === "new" ? "statusToPay" : order.status === "cancelled" && order.rejected ? "statusTurnedDown" : STATUS_COPY[order.status]} ahead={AHEAD} say={say} testId="order-message" />
-        </p>
-        {atTable && order.table ? (
-          <p className="mt-1 type-tag text-accent-ink" data-testid="order-table">
-            {t("eatInAt")} {order.table}
-          </p>
-        ) : null}
+        <Collapse open={callable} className="grid-cols-1">
+          {callable ? (
+            <div className="pt-4">
+              <CallShop phone={shop.phone} />
+            </div>
+          ) : null}
+        </Collapse>
+        {/* Still to pay at the counter: what it comes to, under the number, so the two things the counter asks for are on one
+            card (DAN-219). Marked paid by the shop, its space closes and the bill below says how it was paid. */}
+        <Collapse open={counter} className="-mx-3 grid-cols-1">
+          {counter ? (
+            <div className="pt-4">
+              <p className="notice-strong flex min-h-[4.25rem] items-center justify-between gap-4 rounded-tile px-3.5 py-3" data-testid="pay-at-counter">
+                <span className="min-w-0 font-semibold">{t(payFirst ? "payAtCounter" : "payAtCounterLeaving")}</span>
+                <span className="shrink-0 type-figure">{formatPence(order.totalPence)}</span>
+              </p>
+            </div>
+          ) : null}
+        </Collapse>
+        {step >= 0 ? <Stations step={step} labels={STEPS.map((entry) => say(entry.label))} /> : null}
+
+        {/* About how long, where the shop's owner shows it (DAN-58): the minutes, or the queue alone
+            while the shop has too few finished orders to tell. Ready, there is nothing left to wait
+            for and its space closes. */}
+        <Collapse open={waiting && Boolean(order.wait)} className="-mx-3 grid-cols-1">
+          {waiting && order.wait ? (
+            <div className="pt-4">
+              {order.wait.readyBy ? <Wait wait={{ ...order.wait, readyBy: order.wait.readyBy }} locale={locale} /> : <Queue ahead={order.wait.ahead} />}
+            </div>
+          ) : null}
+        </Collapse>
         {delivering ? (
-          <div className="mt-1" data-testid="order-delivery">
+          <div className={`-mx-3 tile px-3.5 py-3 ${waiting && order.wait ? "mt-2" : "mt-4"}`} data-testid="order-delivery">
             <p>
-              {t("deliveringTo")} <span className="font-display">{order.address}</span>
+              {t("deliveringTo")} <span className="font-semibold">{order.address}</span>
             </p>
             {order.deliveryBy ? <Hint>{t(order.deliveryBy === "uber_direct" ? "deliveredByUber" : "deliveredByShop")}</Hint> : null}
           </div>
         ) : null}
-
-        {/* About how long, where the shop's owner shows it (DAN-58): the minutes, or the queue alone
-            while the shop has too few finished orders to tell; otherwise a picture of what is happening.
-            Ready, there is nothing left to wait for and its space closes. */}
-        <Collapse open={waiting} className="grid-cols-1">
-          {waiting ? (
-            <div className="pt-5">
-              {order.wait?.readyBy ? (
-                <WaitRing wait={{ ...order.wait, readyBy: order.wait.readyBy }} locale={locale} />
-              ) : order.wait ? (
-                <QueuePanel ahead={order.wait.ahead} />
-              ) : progress === null ? (
-                <StageArt status={order.status === "preparing" ? "preparing" : "new"} />
-              ) : null}
-            </div>
-          ) : null}
-        </Collapse>
-
-        {step >= 0 ? <Stations step={step} labels={STEPS.map((entry) => say(entry.label))} /> : null}
       </section>
+
+      {/* Sent, and still on its way: the page asks whether to tell the phone when it is ready (DAN-187). */}
+      <NotifyMe token={token} waiting={waiting} over={over} />
 
       <Collapse open={Boolean(shop.demo) && !over} className="grid-cols-1">
         {shop.demo && !over ? (
@@ -355,29 +399,32 @@ function OrderStatus({ shop, menu }: { shop: Shop; menu: Menu }) {
         </div>
       ) : null}
 
+      {/* Sent without a name or phone (DAN-165): added here, or changed, until the order is finished. */}
+      {order.detailsOpen ? (
+        <div className="mt-4">
+          <MyDetails order={order} token={token} onSaved={setOrder} />
+        </div>
+      ) : null}
+
       <div className="mt-4">
         <Bill shop={shop} order={order} token={token} />
       </div>
 
-      {/* A bank transfer, or a cash delivery from before DAN-118: how it is paid, said plainly beside the bill. Paid by card or at the shop, the bill says so; still to pay at the counter, the top does. */}
+      {/* A bank transfer, or a cash delivery from before DAN-118: how it is paid, said plainly beside the bill. Paid by card or at the shop, the bill says so; still to pay at the counter, the order's card does. */}
       {order.payment.method === "bank_transfer" || (order.payment.method === "at_shop" && order.payment.status === "due" && delivering) ? (
-        <p className="mt-4 type-hint text-ink-soft" data-testid="order-payment">
+        <p className="mt-4 px-5 type-hint text-ink-soft" data-testid="order-payment">
           {order.payment.method === "at_shop" ? t("payOnDelivery") : order.payment.status === "paid" ? t("paidByBank") : t("statusAwaiting")}
         </p>
       ) : null}
 
       {/* On its way, a word on keeping the page; over, the way to order again takes its place. */}
       <Collapse open={!over} className="grid-cols-1">
-        {!over ? (
-          <div className="pt-4">
-            <Notice>{t("keepLink")}</Notice>
-          </div>
-        ) : null}
+        {!over ? <Hint className="px-5 pt-5 text-center">{t("keepLink")}</Hint> : null}
       </Collapse>
       <Collapse open={over} className="grid-cols-1">
         {over ? (
           <div className="pt-4">
-            <Link href={path("/")} prefetch={false} transitionTypes={BACK} className="press flex min-h-14 items-center justify-center gap-2 rounded-full bg-accent font-display text-lg text-on-accent hover:bg-accent-deep">
+            <Link href={path("/")} prefetch={false} transitionTypes={BACK} className={buttonClass("accent", "w-full")}>
               {t("orderAgain")}
               <ArrowIcon />
             </Link>
@@ -388,32 +435,60 @@ function OrderStatus({ shop, menu }: { shop: Shop; menu: Menu }) {
   );
 }
 
+/** How full a bar is once its stage is reached: being prepared goes on for a while, so its bar is part of the way. */
+const REACHED = [1, 0.6, 1, 1];
+
 /**
- * The order's stations (RK, 2 Dec 2026, DAN-101): its stages as stops on a
- * line that fills as the order moves along, as on the website's demo
- * (DAN-114). The stop it has reached is marked; the ones behind it are
- * ticked.
+ * The order's stations (RK, 2 Dec 2026, DAN-101): its stages as bars side by
+ * side, each filling as the order reaches it (DAN-191; stops on a line
+ * before). They are the shop's colour on the way, and green once the order is
+ * ready or done. The stage it has reached is the one in ink.
  */
 function Stations({ step, labels }: { step: number; labels: string[] }) {
   const { t } = useI18n();
   const at = Math.max(0, step);
   return (
-    <div className="mt-6" data-testid="order-stations" data-station={at}>
-      <div className="relative mx-[12.5%] h-1.5 rounded-full bg-paper-deep" aria-hidden>
-        <div className="rail-fill absolute inset-y-0 left-0 rounded-full bg-accent" style={{ width: `${(at / (labels.length - 1)) * 100}%` }} />
-      </div>
-      <ol className="-mt-[0.85rem] grid grid-cols-4" aria-label={t("stationsLabel")}>
+    <div className="@container mt-5">
+      <ol className="grid grid-cols-4 gap-1.5" aria-label={t("stationsLabel")} data-testid="order-stations" data-station={at}>
         {labels.map((label, index) => (
-          <li key={index} aria-current={index === at ? "step" : undefined} className="flex flex-col items-center gap-1.5 text-center">
-            <span className={`relative grid size-6 place-items-center rounded-full border-2 transition-colors duration-500 ${index <= at ? "border-accent bg-accent text-on-accent" : "border-rule bg-card"}`}>
-              <States value={index < at ? "done" : index === at ? "now" : "ahead"} states={{ ahead: null, now: <span className="live-dot size-2 text-on-accent" />, done: <TickIcon className="size-3.5" /> }} />
+          <li key={index} className="min-w-0" aria-current={index === at ? "step" : undefined}>
+            <span aria-hidden className="block h-1.5 overflow-hidden rounded-[3px] bg-tint-3">
+              <span
+                className={`rail-fill block h-full rounded-[3px] ${at >= 2 ? "bg-ok" : "bg-accent"}`}
+                style={{ transform: `translateX(${((index < at ? 1 : index === at ? REACHED[index] : 0) - 1) * 100}%)` }}
+              />
             </span>
-            <span className={`text-[0.78rem] leading-tight transition-colors duration-300 ${index === at ? "font-semibold text-ink" : index < at ? "text-ink" : "text-ink-soft"}`}>{label}</span>
+            {/* Four names side by side need the room. Without it (the smallest phone, or large text) only the stage it is at
+                is named, whole, under its own bar; the last one from the right. */}
+            <span
+              className={`mt-2 block text-[0.8125rem] leading-tight transition-colors duration-300 ${
+                index === at
+                  ? `font-semibold text-ink @max-[17rem]:flex @max-[17rem]:whitespace-nowrap ${index === labels.length - 1 ? "@max-[17rem]:justify-end" : ""}`
+                  : "text-ink-soft @max-[17rem]:mt-0 @max-[17rem]:h-0 @max-[17rem]:overflow-hidden"
+              }`}
+            >
+              {label}
+            </span>
           </li>
         ))}
       </ol>
     </div>
   );
+}
+
+/**
+ * The food in the order's card: its own photo (DAN-191), greyed when the
+ * order will not be made. With no photo of anything in it, what is happening,
+ * drawn small.
+ */
+function Food({ photo, status }: { photo: string | null; status: PublicOrder["status"] }) {
+  const lost = status === "cancelled" || status === "rejected" || status === "expired";
+  if (photo) {
+    // eslint-disable-next-line @next/next/no-img-element -- sized by the cloud already
+    return <img src={photo} alt="" className={`size-[4.5rem] shrink-0 rounded-row bg-accent-tint object-cover ${lost ? "opacity-60 grayscale" : ""}`} />;
+  }
+  if (lost || status === "awaiting_payment") return null;
+  return <StageArt status={status === "new" ? "new" : "preparing"} />;
 }
 
 /**
@@ -426,16 +501,14 @@ function Stations({ step, labels }: { step: number; labels: string[] }) {
 function Ready({ number, atTable }: { number: number | null; atTable: boolean }) {
   const { t } = useI18n();
   return (
-    <section className="relative overflow-hidden rounded-sheet bg-accent px-5 py-5 text-on-accent" role="status" data-testid="order-ready">
-      <span aria-hidden className="absolute -top-14 -right-10 size-44 rounded-full bg-white/15" />
-      <span aria-hidden className="absolute -bottom-20 -left-10 size-48 rounded-full bg-black/10" />
-      <div className="relative flex items-center justify-between gap-4">
+    <section className="rounded-panel bg-accent p-5 text-on-accent" role="status" data-testid="order-ready">
+      <div className="flex items-center justify-between gap-4">
         <div className="min-w-0">
-          <p className="font-display text-[1.875rem] leading-none font-extrabold tracking-tight">{t(atTable ? "readyTableTitle" : "readyTitle")}</p>
-          <p className="mt-1.5 text-[0.9375rem] leading-snug opacity-95">{atTable ? t("readyTable") : t("readyCollect").replace("{number}", number != null ? orderLabel(number) : "")}</p>
+          <p className="type-figure">{t(atTable ? "readyTableTitle" : "readyTitle")}</p>
+          <p className="mt-1 leading-snug">{atTable ? t("readyTable") : t("readyCollect").replace("{number}", number != null ? orderLabel(number) : "")}</p>
         </div>
         {!atTable && number != null ? (
-          <span className="grid shrink-0 place-items-center rounded-[1.25rem] bg-on-accent px-3.5 py-2.5 font-display text-[1.625rem] leading-none font-extrabold text-accent tabular-nums">{orderLabel(number)}</span>
+          <span className="-my-2 -mr-2 grid shrink-0 place-items-center self-stretch rounded-tile bg-card px-4 py-3 font-display text-[1.75rem] leading-none tracking-[-0.02em] text-ink tabular-nums">{orderLabel(number)}</span>
         ) : null}
       </div>
     </section>
@@ -443,12 +516,11 @@ function Ready({ number, atTable }: { number: number | null; atTable: boolean })
 }
 
 /**
- * About how long until the order is ready (DAN-100): a ring that empties as
- * the time passes, with the minutes left inside it, said once and rolling as
- * they go down (DAN-114); beside it the time it should be ready by, and the
- * orders before it.
+ * About how long until the order is ready (DAN-58, DAN-100): the time it
+ * should be ready by and the orders before it, and beside them the minutes
+ * left, said once and rolling as they go down (DAN-114, DAN-191).
  */
-function WaitRing({ wait, locale }: { wait: OrderWait & { readyBy: string }; locale: string }) {
+function Wait({ wait, locale }: { wait: OrderWait & { readyBy: string }; locale: string }) {
   const { t } = useI18n();
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -456,56 +528,70 @@ function WaitRing({ wait, locale }: { wait: OrderWait & { readyBy: string }; loc
     return () => window.clearInterval(timer);
   }, []);
   const left = Math.max(0, Date.parse(wait.readyBy) - now);
-  // The longest wait seen is the full ring: it empties from there.
-  const [longest, setLongest] = useState(left);
-  if (left > longest) setLongest(left);
-  const gone = longest > 0 ? 1 - left / longest : 1;
   const minutes = Math.ceil(left / 60_000);
-  const round = 2 * Math.PI * 52;
   const ahead = wait.ahead ?? 0;
   return (
-    <div className="flex items-center gap-5 rounded-card bg-accent-wash p-4" data-testid="order-wait">
+    <div className="flex min-h-[4.25rem] items-center justify-between gap-4 tile px-3.5 py-3" data-testid="order-wait">
       <p className="sr-only">
         {t("waitLabel")} {minutes} {t("waitMinutesUnit")}
       </p>
-      <div className="relative size-28 shrink-0" aria-hidden>
-        <svg viewBox="0 0 120 120" className="size-full -rotate-90">
-          <circle cx="60" cy="60" r="52" fill="none" stroke="currentColor" strokeWidth="10" className="text-paper-deep" />
-          <circle
-            cx="60"
-            cy="60"
-            r="52"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="10"
-            strokeLinecap="round"
-            className="wait-ring text-accent"
-            strokeDasharray={round}
-            strokeDashoffset={round * gone}
-          />
-        </svg>
-        <span className="absolute inset-0 grid place-items-center text-center">
-          <span>
-            <span className="block font-display text-4xl leading-none font-extrabold tabular-nums" data-testid="wait-minutes">
-              <Roll>{String(minutes)}</Roll>
-            </span>
-            <span className="block text-xs font-semibold tracking-wide text-ink-soft uppercase">{t("waitMinutesUnit")}</span>
-          </span>
-        </span>
-      </div>
       <div className="min-w-0">
-        <p className="font-display text-xl leading-tight">
-          <Roll variant="fade">{minutes > 0 ? t("readyAround").replace("{time}", formatTime(wait.readyBy, locale)) : t("almostReady")}</Roll>
+        <p className="font-semibold">
+          <States
+            className="words"
+            align="start"
+            value={minutes > 0 ? "around" : "almost"}
+            states={{ around: <Figured words={t("readyAround")} mark="{time}" figure={formatTime(wait.readyBy, locale)} />, almost: t("almostReady") }}
+          />
         </p>
         <Collapse open={ahead > 0} className="grid-cols-1">
           {ahead > 0 ? (
-            <p className="pt-1 type-hint font-medium text-accent-ink">
-              <Roll variant="fade">{ahead === 1 ? t("aheadOne") : t("aheadMany").replace("{n}", String(ahead))}</Roll>
+            <p className="type-hint text-ink-soft">
+              <Ahead count={ahead} />
             </p>
           ) : null}
         </Collapse>
       </div>
+      <p className="flex shrink-0 items-baseline gap-1.5 type-figure" aria-hidden>
+        <span data-testid="wait-minutes">
+          <Roll>{String(minutes)}</Roll>
+        </span>
+        <span className="text-xl">{t("waitMinutesUnit")}</span>
+      </p>
     </div>
+  );
+}
+
+/**
+ * A sentence with one figure in it: a count, a time. The words wrap as any
+ * sentence does, so on a narrow phone they take a second line and never run
+ * out of their card (RK, 21 Dec 2026). Only the figure, a few characters that
+ * never need to wrap, changes on itself.
+ */
+function Figured({ words, mark, figure }: { words: string; mark: string; figure: string }) {
+  const at = words.indexOf(mark);
+  if (at < 0) return <>{words}</>;
+  return (
+    <>
+      {words.slice(0, at)}
+      <Roll variant="fade">{figure}</Roll>
+      {words.slice(at + mark.length)}
+    </>
+  );
+}
+
+/**
+ * How many orders are before this one, as a sentence. Its forms (several, one
+ * and, in the queue, none) are stacked in one place and hand over to each
+ * other; the box holds the tallest, so nothing under it moves.
+ */
+function Ahead({ count, next = false }: { count: number; next?: boolean }) {
+  const { t } = useI18n();
+  const many = <Figured words={t("aheadMany")} mark="{n}" figure={String(Math.max(count, 2))} />;
+  return next ? (
+    <States className="words" align="start" value={count === 0 ? "next" : count === 1 ? "one" : "many"} states={{ many, one: t("aheadOne"), next: t("queueNext") }} />
+  ) : (
+    <States className="words" align="start" value={count === 1 ? "one" : "many"} states={{ many, one: t("aheadOne") }} />
   );
 }
 
@@ -513,20 +599,21 @@ function WaitRing({ wait, locale }: { wait: OrderWait & { readyBy: string }; loc
  * The queue alone (DAN-58): how many orders are before this one, while the
  * shop has too few finished orders to tell the minutes.
  */
-function QueuePanel({ ahead }: { ahead: number | null }) {
+function Queue({ ahead }: { ahead: number | null }) {
   const { t } = useI18n();
   const count = ahead ?? 0;
   return (
-    <div className="flex items-center gap-5 rounded-card bg-accent-wash p-4" data-testid="order-queue">
-      <span className="grid size-20 shrink-0 place-items-center rounded-full bg-card font-display text-4xl font-extrabold text-accent-ink tabular-nums" aria-hidden>
-        <Roll>{String(count)}</Roll>
-      </span>
+    <div className="flex min-h-[4.25rem] items-center justify-between gap-4 tile px-3.5 py-3" data-testid="order-queue">
       <div className="min-w-0">
-        <p className="type-label text-ink-soft">{t("queueLabel")}</p>
-        <p className="font-display text-2xl leading-tight">
-          <Roll variant="fade">{count === 0 ? t("queueNext") : count === 1 ? t("aheadOne") : t("aheadMany").replace("{n}", String(count))}</Roll>
+        <p className="type-hint text-ink-soft">{t("queueLabel")}</p>
+        <p className="font-semibold">
+          <Ahead count={count} next />
         </p>
       </div>
+      {/* None before it, the words say it all. */}
+      <p className="shrink-0 type-figure" aria-hidden>
+        <Roll align="end">{count > 0 ? String(count) : ""}</Roll>
+      </p>
     </div>
   );
 }
@@ -534,19 +621,19 @@ function QueuePanel({ ahead }: { ahead: number | null }) {
 /** What is happening, drawn: received (a slip with a tick), then being prepared (a bowl, its steam still). The two hand over in place. Decoration only. */
 function StageArt({ status }: { status: "new" | "preparing" }) {
   return (
-    <div className="grid place-items-center rounded-card bg-accent-wash py-5" aria-hidden>
+    <div className="grid size-[4.5rem] shrink-0 place-items-center rounded-row bg-accent-tint" aria-hidden>
       <States
         value={status}
         states={{
           new: (
-            <svg viewBox="0 0 120 90" className="h-24 w-32 text-accent">
+            <svg viewBox="15 0 90 90" className="size-12 text-accent">
               <path d="M34 10h52v68l-6.5-5-6.5 5-6.5-5-6.5 5-6.5-5-6.5 5-6.5-5L34 78Z" fill="currentColor" opacity="0.18" />
               <path d="M34 10h52v68l-6.5-5-6.5 5-6.5-5-6.5 5-6.5-5-6.5 5-6.5-5L34 78Z" fill="none" stroke="currentColor" strokeWidth="3.5" strokeLinejoin="round" />
               <path className="placed-tick" d="M47 44l9 9 18-20" fill="none" stroke="currentColor" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round" pathLength="1" />
             </svg>
           ),
           preparing: (
-            <svg viewBox="0 0 120 90" className="h-24 w-32 text-accent">
+            <svg viewBox="10 0 100 90" className="size-12 text-accent">
               <path d="M44 30c-5-6 5-10 0-17" fill="none" stroke="currentColor" strokeWidth="4" strokeLinecap="round" opacity="0.7" />
               <path d="M60 26c-5-6 5-10 0-17" fill="none" stroke="currentColor" strokeWidth="4" strokeLinecap="round" opacity="0.7" />
               <path d="M76 30c-5-6 5-10 0-17" fill="none" stroke="currentColor" strokeWidth="4" strokeLinecap="round" opacity="0.7" />
@@ -561,44 +648,97 @@ function StageArt({ status }: { status: "new" | "preparing" }) {
   );
 }
 
+/** The bank card's rows, in the order a bank app asks for them (DAN-163). */
+const BANK_ROWS: { field: BankField; label: CopyKey; copy: CopyKey; id: string }[] = [
+  { field: "name", label: "bankName", copy: "bankCopyName", id: "bank-name" },
+  { field: "sortCode", label: "bankSortCode", copy: "bankCopySortCode", id: "bank-sort-code" },
+  { field: "account", label: "bankAccount", copy: "bankCopyAccount", id: "bank-account" },
+  { field: "amount", label: "bankAmount", copy: "bankCopyAmount", id: "bank-amount" },
+  { field: "reference", label: "bankReference", copy: "bankCopyReference", id: "bank-reference" },
+];
+
 /**
  * How to pay an unpaid bank-transfer order: the shop's details, the amount
- * and the reference. Nothing here says it is paid: the shop confirms that.
+ * and the reference. Each row has its label over its value and a button that
+ * copies it as a bank app wants it: the sort code as six digits, the amount
+ * without the pound sign (DAN-163). Where the browser will not copy, the value
+ * is selected instead. Nothing here says it is paid: the shop confirms that.
  */
 function BankTransfer({ details, payBy }: { details: NonNullable<PublicOrder["bankTransfer"]>; payBy: string | null }) {
   const { t, locale } = useI18n();
-  const rows: [CopyKey, string, string][] = [
-    ["bankName", details.accountName, "bank-name"],
-    ["bankSortCode", details.sortCode, "bank-sort-code"],
-    ["bankAccount", details.accountNumber, "bank-account"],
-    ["bankAmount", formatPence(details.amountPence), "bank-amount"],
-  ];
+  const [copied, setCopied] = useState<BankField | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (timer.current) clearTimeout(timer.current);
+  }, []);
+  const shown: Record<BankField, string> = {
+    name: details.accountName,
+    sortCode: details.sortCode,
+    account: details.accountNumber,
+    amount: formatPence(details.amountPence),
+    reference: details.reference,
+  };
+
+  async function copy(field: BankField, id: string) {
+    if (await copyToClipboard(bankCopyText(field, details), navigator.clipboard)) {
+      if (timer.current) clearTimeout(timer.current);
+      setCopied(field);
+      timer.current = setTimeout(() => setCopied(null), 2000);
+      return;
+    }
+    // No clipboard: select the value, ready to copy by hand.
+    const value = document.querySelector(`[data-testid="${id}"]`);
+    const selection = window.getSelection();
+    if (!value || !selection) return;
+    const range = document.createRange();
+    range.selectNodeContents(value);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+
   return (
-    <section className="rounded-sheet border-l-[6px] border-l-accent bg-card p-5" data-testid="bank-transfer" aria-labelledby="bank-title">
-      <h2 id="bank-title" className="type-section">
-        {t("bankTitle")}
-      </h2>
-      <dl className="mt-3 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2">
-        {rows.map(([label, value, id]) => (
-          <div key={id} className="contents">
-            <dt className="text-ink-soft">{t(label)}</dt>
-            <dd className="font-display text-lg tabular-nums select-all" data-testid={id}>
-              {value}
-            </dd>
-          </div>
-        ))}
-        <dt className="text-ink-soft">{t("bankReference")}</dt>
-        <dd className="font-display text-2xl tracking-[0.08em] select-all" data-testid="bank-reference">
-          {details.reference}
-        </dd>
+    <section className="card p-5" data-testid="bank-transfer" aria-labelledby="bank-title">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+        <h2 id="bank-title" className="flex items-center gap-2 type-section">
+          <Landmark aria-hidden className="size-6 shrink-0" strokeWidth={1.75} />
+          {t("bankTitle")}
+        </h2>
+        {payBy ? (
+          <p className="type-hint text-ink-soft" data-testid="bank-pay-by">
+            {t("payBy")} {formatTime(payBy, locale)}
+          </p>
+        ) : null}
+      </div>
+      <dl className="mt-2">
+        {BANK_ROWS.map(({ field, label, copy: copyLabel, id }) => {
+          const reference = field === "reference";
+          const done = copied === field;
+          return (
+            <div key={id} className={`grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 ${reference ? "-mx-3 mt-1 rounded-tile bg-accent-tint px-3 py-3" : "py-2"}`}>
+              <dt className="col-start-1 type-hint text-ink-soft">{t(label)}</dt>
+              <dd className={`col-start-1 min-w-0 font-display tabular-nums break-words select-all ${reference ? "text-2xl tracking-[0.06em]" : "text-lg"}`} data-testid={id}>
+                {shown[field]}
+              </dd>
+              {reference ? (
+                <dd className="col-start-1 mt-1 type-hint text-ink-soft" data-testid="bank-use-reference">
+                  {t("bankUseReference")}
+                </dd>
+              ) : null}
+              <dd className={`col-start-2 row-start-1 self-center ${reference ? "row-span-3" : "row-span-2"}`}>
+                <IconButton label={t(copyLabel)} onClick={() => void copy(field, id)} className={done ? "bg-ok! text-white!" : ""} data-testid={`${id}-copy`} data-copied={done ? "true" : undefined}>
+                  {done ? <Check aria-hidden className="size-5" strokeWidth={2.25} /> : <Copy aria-hidden className="size-5" strokeWidth={2.25} />}
+                </IconButton>
+              </dd>
+            </div>
+          );
+        })}
       </dl>
-      <p className="mt-3 type-hint">{t("bankUseReference")}</p>
-      <p className="mt-1 type-hint font-display">{t("bankNotConfirmed")}</p>
-      {payBy ? (
-        <Hint className="mt-1">
-          {t("payBy")} {formatTime(payBy, locale)}
-        </Hint>
-      ) : null}
+      <p role="status" className="sr-only" data-testid="bank-copied">
+        {copied ? t("bankCopied") : ""}
+      </p>
+      <Notice className="mt-4" data-testid="bank-not-confirmed">
+        {t("bankNotConfirmed")}
+      </Notice>
     </section>
   );
 }
@@ -618,14 +758,14 @@ function Courier({ courier }: { courier: PublicOrder["courier"] }) {
   if (!courier || !say) return null;
   const moving = courier.status !== "delivered";
   return (
-    <section className="rounded-sheet border border-rule bg-card p-5" data-testid="order-courier">
+    <section className="card p-5" data-testid="order-courier">
       <h2 className="type-section">{t("courierTitle")}</h2>
       <p className="mt-1" data-testid="courier-status">
         {t(say)}
         {moving && courier.dropoffEta ? ` ${t("courierArrives")} ${formatTime(courier.dropoffEta, locale)}.` : null}
       </p>
       {moving && courier.trackingUrl.startsWith("https://") ? (
-        <a href={courier.trackingUrl} target="_blank" rel="noreferrer noopener" className="mt-2 inline-flex min-h-control items-center font-display text-accent-ink underline" data-testid="courier-track">
+        <a href={courier.trackingUrl} target="_blank" rel="noreferrer noopener" className="mt-1 inline-flex min-h-control items-center font-medium text-ink underline underline-offset-4" data-testid="courier-track">
           {t("courierTrack")}
         </a>
       ) : null}

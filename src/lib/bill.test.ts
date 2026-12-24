@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { billFileName, billModel, paidAtShop, paidOnline, toPayAtCounter } from "./bill";
+import { billFileName, billModel, numberOnBill, paidAtShop, paidOnline, toPayAtCounter } from "./bill";
 import { wrap } from "./bill-image";
 import type { PublicOrder } from "./types";
 
@@ -37,7 +37,7 @@ function order(patch: Partial<PublicOrder> = {}): PublicOrder {
 }
 
 describe("a customer's bill", () => {
-  it("says what was ordered and that it is not proof of payment", () => {
+  it("says what was ordered, and unpaid says it is not proof of payment", () => {
     const bill = billModel(shop, order(), "en", t);
     expect(bill.shopName).toBe("Golden Dragon");
     expect(bill.shopLines).toEqual(["1 High St", "Leeds", "0113 496 0000"]);
@@ -51,30 +51,69 @@ describe("a customer's bill", () => {
     ]);
     expect(bill.total).toBe("£12.10");
     expect(bill.notProof).toBe("[billNotProof]");
-    // Not paid online through Dan: no payment part.
+    // Unpaid: no payment receipt.
     expect(bill.payment).toBeNull();
   });
 
-  it("has payment details for an order paid online by card, and one the shop marked paid at the shop (DAN-118)", () => {
+  it("hides the not-proof line once paid, and has payment details for an order paid online by card, and one the shop marked paid at the shop (DAN-118)", () => {
     const paid = order({ payment: { method: "card", status: "paid" }, paidPence: 1210 });
     expect(paidOnline(paid)).toBe(true);
-    expect(billModel(shop, paid, "en", t).payment).toEqual({ title: "[billPayment]", method: "[billPaidCard]", amountLabel: "[billAmountPaid]", amount: "£12.10", refunded: null });
+    const paidBill = billModel(shop, paid, "en", t);
+    expect(paidBill.notProof).toBeNull();
+    expect(paidBill.payment).toEqual({ title: "[billPayment]", method: "[billPaidCard]", amountLabel: "[billAmountPaid]", amount: "£12.10", refunded: null });
     // What was taken stays, even when the bill changed afterwards.
     expect(billModel(shop, order({ payment: { method: "card", status: "paid" }, paidPence: 1000 }), "en", t).payment?.amount).toBe("£10.00");
     // Paid at the counter, once the shop marks it: the same part, as at the shop.
     const counter = order({ payment: { method: "at_shop", status: "paid" } });
     expect(paidAtShop(counter)).toBe(true);
+    expect(billModel(shop, counter, "en", t).notProof).toBeNull();
     expect(billModel(shop, counter, "en", t).payment).toEqual({ title: "[billPayment]", method: "[billPaidAtShop]", amountLabel: "[billAmountPaid]", amount: "£12.10", refunded: null });
+    for (const payment of [{ method: "bank_transfer", status: "paid" }] as const) {
+      const bill = billModel(shop, order({ payment }), "en", t);
+      // Paid another way: no not-proof line, and no Dan payment receipt.
+      expect(bill.notProof, JSON.stringify(payment)).toBeNull();
+      expect(bill.payment, JSON.stringify(payment)).toBeNull();
+    }
     for (const payment of [
-      { method: "bank_transfer", status: "paid" },
       { method: "at_shop", status: "due" },
       { method: "card", status: "due" },
     ] as const) {
-      expect(billModel(shop, order({ payment }), "en", t).payment, JSON.stringify(payment)).toBeNull();
+      const bill = billModel(shop, order({ payment }), "en", t);
+      // Still to pay: the not-proof line, and no payment receipt.
+      expect(bill.notProof, JSON.stringify(payment)).toBe("[billNotProof]");
+      expect(bill.payment, JSON.stringify(payment)).toBeNull();
     }
+    const due = billModel(shop, order({ payment: { method: "card", status: "due" } }), "en", t);
+    expect(due.notProof).toBe("[billNotProof]");
+    expect(due.payment).toBeNull();
     const refunded = billModel(shop, order({ status: "cancelled", refund: "refunded", payment: { method: "card", status: "paid" } }), "en", t);
     expect(refunded.cancelled).toBe("[billCancelled]");
+    expect(refunded.notProof).toBeNull();
     expect(refunded.payment?.refunded).toBe("[billRefunded]");
+  });
+
+  it("says card only for a card: a bank app and any other way are said as they are, and so is the refund (DAN-244)", () => {
+    for (const [onlineWay, paid, back] of [
+      // From before the way was kept: by card.
+      [undefined, "billPaidCard", "billRefunded"],
+      [null, "billPaidCard", "billRefunded"],
+      ["card", "billPaidCard", "billRefunded"],
+      ["pay_by_bank", "billPaidBankApp", "billRefundedOnline"],
+      ["link", "billPaidOnline", "billRefundedOnline"],
+      ["other", "billPaidOnline", "billRefundedOnline"],
+    ] as const) {
+      const payment = { method: "card", status: "paid", onlineWay } as const;
+      const bill = billModel(shop, order({ payment }), "en", t);
+      expect(bill.payment?.method, String(onlineWay)).toBe(`[${paid}]`);
+      expect(bill.payment?.refunded, String(onlineWay)).toBeNull();
+      const cancelled = billModel(shop, order({ status: "cancelled", refund: "refunded", payment }), "en", t);
+      expect(cancelled.payment?.refunded, String(onlineWay)).toBe(`[${back}]`);
+    }
+    // A way a newer cloud knows and this page does not: paid online, never by card.
+    const newer = { method: "card", status: "paid", onlineWay: "a_new_one" } as unknown as PublicOrder["payment"];
+    expect(billModel(shop, order({ payment: newer }), "en", t).payment?.method).toBe("[billPaidOnline]");
+    // The counter is the counter, whatever is beside it.
+    expect(billModel(shop, order({ payment: { method: "at_shop", status: "paid", onlineWay: null } }), "en", t).payment?.method).toBe("[billPaidAtShop]");
   });
 
   it("has the promo code after the shop's charges, and says a free order was free (DAN-67)", () => {
@@ -99,6 +138,10 @@ describe("a customer's bill", () => {
     expect(toPayAtCounter({ ...due, payment: { method: "card", status: "due" } })).toBe(false);
     // Over: nothing to pay for here.
     for (const status of ["completed", "cancelled", "expired", "rejected"] as const) expect(toPayAtCounter({ ...due, status }), status).toBe(false);
+    // A table that pays at the end is served first (DAN-239): still to pay, until the shop marks it Paid.
+    expect(toPayAtCounter({ ...due, status: "completed", fulfilment: "eat_in" })).toBe(true);
+    expect(toPayAtCounter({ ...due, status: "completed", fulfilment: "eat_in", payment: { method: "at_shop", status: "paid" } })).toBe(false);
+    expect(toPayAtCounter({ ...due, status: "cancelled", fulfilment: "eat_in" })).toBe(false);
     // A cash delivery from before cash on delivery was switched off is paid to the driver, not at the counter.
     expect(toPayAtCounter({ ...due, fulfilment: "delivery" })).toBe(false);
   });
@@ -133,5 +176,27 @@ describe("the image's lines", () => {
     expect(wrap(measure, "香酥鴨四分一", 4)).toEqual(["香酥鴨四", "分一"]);
     expect(wrap(measure, "Supercalifragilistic", 8)).toEqual(["Supercal", "ifragili", "stic"]);
     expect(wrap(measure, "", 8)).toEqual([""]);
+  });
+});
+
+/** What the bill's head says of the order's number once it is placed (DAN-211, text 78). */
+describe("the number in the bill's head", () => {
+  const card = (patch: Partial<PublicOrder> = {}) => order({ number: null, status: "awaiting_payment", payment: { method: "card", status: "due" }, ...patch } as Partial<PublicOrder>);
+
+  it("is the order's own whenever it has one", () => {
+    expect(numberOnBill(order(), false)).toBe(12);
+    expect(numberOnBill(card({ number: 7 }), true)).toBe(7);
+  });
+
+  it("is awaited while a card order or a bank transfer waits for its payment", () => {
+    expect(numberOnBill(card(), false)).toBe("awaited");
+    expect(numberOnBill(card({ payment: { method: "bank_transfer", status: "due" } } as Partial<PublicOrder>), false)).toBe("awaited");
+  });
+
+  it("is not spoken of where the order is paid or free and the page has no number to hand", () => {
+    // Stamped PAID, and the order with its number has not come.
+    expect(numberOnBill(card(), true)).toBeNull();
+    expect(numberOnBill(order({ number: null, payment: { method: "card", status: "paid" } } as Partial<PublicOrder>), false)).toBeNull();
+    expect(numberOnBill(order({ number: null, payment: { method: "at_shop", status: "paid", free: true } } as Partial<PublicOrder>), false)).toBeNull();
   });
 });

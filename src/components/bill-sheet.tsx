@@ -2,30 +2,36 @@
 
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { ApiError, loadOrder } from "@/lib/api";
 import { LineCup } from "@/cup/line-cup";
 import { count, lines, total } from "@/lib/basket";
+import { numberOnBill } from "@/lib/bill";
+import { clearAnswers, holdAnswers, sentAs, setAnswer } from "@/lib/checkout-answers";
 import { lineLook } from "@/lib/drink-visuals";
-import { followOrder } from "@/lib/follow";
-import { formatPence, primaryName, signedPence } from "@/lib/format";
+import { askUntilPaid, followOrder } from "@/lib/follow";
+import { formatPence, orderLabel, primaryName, signedPence } from "@/lib/format";
 import { errorKey, useI18n } from "@/lib/i18n";
 import { handOver } from "@/lib/placed";
 import { sitePath } from "@/lib/site";
 import { promoRate } from "@/lib/promo";
 import { liftSlip } from "@/lib/slip";
-import type { Menu, PublicOrder, Shop } from "@/lib/types";
-import { cameFrom, clearStep, goToStep, isStepName, replaceStep, useStepName } from "@/lib/use-checkout-step";
+import type { Way } from "@/lib/ordering";
+import type { Menu, PayWith, PublicOrder, Shop } from "@/lib/types";
+import { clearStep, goToStep, isStepName, putDown, replaceStep, useStepName } from "@/lib/use-checkout-step";
 import { prefersStill } from "@/lib/use-media";
-import { cancelTablePayment, guestLabel, sameGuest, useCartProblem } from "@/lib/table-cart";
+import { rememberSitting } from "@/lib/sitting";
+import { guestLabel, sameGuest, useCartProblem } from "@/lib/table-cart";
 import { useOrderBasket } from "@/lib/use-order-basket";
+import { Collapse } from "@/stageshow/kit/motion/Collapse";
 import { Roll } from "@/stageshow/kit/motion/Roll";
 import { States } from "@/stageshow/kit/motion/States";
 import { BillButton, BillFoot } from "./bill-foot";
 import type { CardState } from "./card-payment";
 import { Checkout } from "./checkout";
+import { NoAnswer } from "./no-answer";
 import { FORWARD } from "./page-transition";
 import { PayStep } from "./pay";
-import { ArrowIcon, DownIcon, LinkButton, Notice } from "./ui";
+import { TablePaymentBack } from "./table-payment-back";
+import { DownIcon } from "./ui";
 
 /**
  * The paper bill (RK, 2 Dec 2026, DAN-101). The basket is a bill: on a phone
@@ -41,7 +47,8 @@ import { ArrowIcon, DownIcon, LinkButton, Notice } from "./ui";
  *
  * What is added is printed on the bill, as on the website's demo (DAN-114):
  * "+ 1 × name" for a moment, and the count rolls. The total is said once: on
- * the peeking bill, and at the foot of the open one.
+ * the peeking bill, and at the foot of the open one. The head says once whose
+ * bill it is and how far it has gone (DAN-191).
  */
 
 /** Whether the bill is up: the address names a step of the checkout. */
@@ -49,8 +56,13 @@ export function useBillOpen(): boolean {
   return isStepName(useStepName());
 }
 
-/** An order placed from the bill. `table`: the phone's table token, when it was the table's shared cart (DAN-145). */
-type Placed = { token: string; order: PublicOrder; table?: string };
+/**
+ * An order placed from the bill. `table`: the phone's table token, when it was the table's shared cart (DAN-145).
+ * `here`: it is being paid on the checkout's last step, in the card form there (Stripe's, DAN-242, or Square's, DAN-218), which stays up until it is.
+ * It has what the order was sent from, as the basket is empty by then, and the checkout can be drawn again meanwhile: the tablet was turned (DAN-211, text 28).
+ */
+export type Placed = { token: string; order: PublicOrder; table?: string; here?: SentFrom };
+type SentFrom = Pick<ReturnType<typeof useOrderBasket>, "basket" | "table"> & { way: Way; payWays: PayWith[] };
 
 export function BillSheet({ shop, menu, wide, startOpen = false }: { shop: Shop; menu: Menu; wide: boolean; startOpen?: boolean }) {
   const { t, locale } = useI18n();
@@ -67,12 +79,19 @@ export function BillSheet({ shop, menu, wide, startOpen = false }: { shop: Shop;
   const named = useStepName();
   const [placed, setPlaced] = useState<Placed | null>(null);
   const [stamp, setStamp] = useState<"paid" | "sent" | null>(null);
-  // The card payment's time ran out (its live channel said so): at a table, the cart is back on the bill (DAN-145).
+  // The card payment's time ran out (the shop said so): at a table, the cart is back on the bill (DAN-145).
   const [lapsed, setLapsed] = useState(false);
+  // The card has been taken, and the shop's word that it has the order is still to come. And whether nobody has given it for ten seconds (DAN-259).
+  const [taken, setTaken] = useState(false);
+  const [noAnswer, setNoAnswer] = useState(false);
   // Stamped and on its way to the order's page: it stays up until that page has taken its place.
   const [leaving, setLeaving] = useState(false);
-  // The order as its live channel last gave it: what its own page starts from.
+  // The order as the shop last gave it: what its own page starts from.
   const latest = useRef<PublicOrder | null>(null);
+  // And its number as the shop last gave it, for the bill's head: a card order has one only once it is paid (DAN-211, text 78).
+  const [number, setNumber] = useState<number | null>(null);
+  // Each checkout is its own: one left with a payment not made (the bill closed, or a table's payment given up) is not carried into the next.
+  const [visit, setVisit] = useState(0);
   const scroller = useRef<HTMLDivElement>(null);
   const sheet = useRef<HTMLDivElement>(null);
   const dim = useRef<HTMLDivElement>(null);
@@ -92,16 +111,19 @@ export function BillSheet({ shop, menu, wide, startOpen = false }: { shop: Shop;
 
   // Nothing left on a phone's bill and nothing placed: it goes down.
   useEffect(() => {
-    if (!wide && !has && isStepName(named)) clearStep();
+    if (!wide && !has && isStepName(named)) putDown();
   }, [wide, has, named]);
 
   const openBill = () => goToStep("order");
   const closeBill = useCallback(() => {
     // A card payment left for later is paid from the order's own page; the menu leads back to it.
     setPlaced(null);
-    if (cameFrom() === "") window.history.back();
-    else clearStep();
-  }, []);
+    setTaken(false);
+    // The next checkout has a card form of its own, and says nothing of what was typed in this one.
+    setAnswer("cardTyped", false);
+    if (placed) setVisit((n) => n + 1);
+    putDown();
+  }, [placed]);
 
   // Up on a phone: the menu under it stays where it is, and Escape closes it (the wallet's sheet takes its own Escape).
   useEffect(() => {
@@ -120,8 +142,11 @@ export function BillSheet({ shop, menu, wide, startOpen = false }: { shop: Shop;
   }, [wide, state, closeBill]);
 
   const onPlaced = useCallback((next: Placed) => {
+    sentAs(next.token);
     setPlaced(next);
+    setNumber(next.order.number);
     setLapsed(false);
+    setTaken(false);
     // Paid in person, it is with the shop already: stamped SENT. So is a bank transfer: its bank details are on the
     // order's own page, and the shop marks it paid when the money arrives. A card order waits for its payment, on the bill;
     // a demo shop's was paid before it was sent (DAN-110), and is stamped PAID at once.
@@ -131,29 +156,66 @@ export function BillSheet({ shop, menu, wide, startOpen = false }: { shop: Shop;
     else if (next.order.status !== "awaiting_payment" || next.order.payment.method === "bank_transfer") setStamp("sent");
   }, []);
 
-  // A card order on the bill: the order's live channel says when it is paid.
+  // What the customer typed stays on the bill while that shows their order, and goes once the order has gone to the shop (DAN-211, text 28).
+  useEffect(() => (placed ? holdAnswers() : undefined), [placed]);
+  useEffect(() => {
+    if (stamp) clearAnswers();
+  }, [stamp]);
+
+  // A card order on the bill: the shop says when it has the payment, on the order's live channel or when it is asked (DAN-259).
   useEffect(() => {
     if (!placed || placed.order.status !== "awaiting_payment") return;
-    return followOrder(placed.token, {
-      onData: ({ order }) => {
-        latest.current = order;
-        if (order.status === "new" || order.status === "preparing" || order.status === "ready") setStamp("paid");
-        if (order.status === "expired") setLapsed(true);
+    const stop = followOrder(
+      placed.token,
+      {
+        onData: ({ order }) => {
+          latest.current = order;
+          setNumber(order.number);
+          if (order.status === "expired") setLapsed(true);
+          // Paid, however far the shop has got with it since.
+          else if (order.status !== "awaiting_payment") setStamp("paid");
+        },
+        onNoAnswer: setNoAnswer,
       },
-    });
+      { known: placed.order },
+    );
+    return () => {
+      stop();
+      setNoAnswer(false);
+    };
   }, [placed]);
+
+  // Stripe or Square has the payment: the shop is asked until it has the order, and the bill is stamped.
+  const onTaken = useCallback((token: string) => {
+    setTaken(true);
+    askUntilPaid(token);
+  }, []);
+  // Said only once it is paid: until then nothing on the bill waits for the shop.
+  const unheard = taken && noAnswer && !stamp;
 
   // At a table, the guest paying gave the payment up (DAN-145): the table's cart is as it was, on the bill's first page.
   const backToBill = useCallback(() => {
     setPlaced(null);
+    setVisit((n) => n + 1);
     setLapsed(false);
+    setTaken(false);
+    setAnswer("cardTyped", false);
     replaceStep("order");
   }, []);
   // Going back found the payment had gone through: stamped, as if paid here.
   const paidAfterAll = useCallback((order: PublicOrder | null) => {
-    if (order) latest.current = order;
+    if (order) {
+      latest.current = order;
+      setNumber(order.number);
+    }
     setStamp("paid");
   }, []);
+
+  // A table order that has gone to the shop: its dishes can be ordered again during this sitting.
+  useEffect(() => {
+    if (!stamp || !placed?.table) return;
+    rememberSitting(placed.table, placed.order.lines);
+  }, [stamp, placed]);
 
   // Stamped: a moment to see it. Then the order's own page comes in under the bill, with the order as it is now, and the
   // bill lifts off it. Where motion is reduced the page simply follows.
@@ -262,7 +324,22 @@ export function BillSheet({ shop, menu, wide, startOpen = false }: { shop: Shop;
   // Drag the bill up to open it, down to close it; a tap opens it.
   const drag = useRef<{ startY: number; startT: number; from: number; moved: boolean } | null>(null);
   const dragged = useRef(false);
-  const peekHeight = () => (handle.current?.offsetHeight ?? 88) + 6;
+  const peekHeight = () => (handle.current?.offsetHeight ?? 72) + 6;
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    if (wide || state !== "peek") {
+      root.style.setProperty("--bill-peek", "0px");
+      return () => root.style.removeProperty("--bill-peek");
+    }
+    const apply = () => root.style.setProperty("--bill-peek", `${peekHeight()}px`);
+    apply();
+    const watch = handle.current ? new ResizeObserver(apply) : null;
+    if (handle.current) watch?.observe(handle.current);
+    return () => {
+      watch?.disconnect();
+      root.style.removeProperty("--bill-peek");
+    };
+  }, [wide, state, items, ticker?.on]);
   const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     if (wide || (state !== "open" && state !== "peek") || stamp) return;
     const height = sheet.current?.offsetHeight ?? 0;
@@ -306,11 +383,21 @@ export function BillSheet({ shop, menu, wide, startOpen = false }: { shop: Shop;
   const billSum = placed ? placed.order.totalPence : sum;
   const counted = `${billItems} ${t(billItems === 1 ? "item" : "items")}`;
   const label = `${t("yourBill")} · ${counted}`;
+  // Whose bill it is, and that it is not sent yet, or its number once it is (DAN-211, text 78): awaited only while a payment
+  // is. An empty bill is only the shop's. Where the two do not fit, it is the shop's name that is cut.
+  const given = placed ? numberOnBill({ ...placed.order, number }, stamp === "paid") : null;
+  const stands = placed ? (given === "awaited" ? t("awaitingNumber") : given === null ? "" : `${t("billOrder")} ${orderLabel(given)}`) : items > 0 ? t("billNotSent") : "";
+  const about = (
+    <span className="flex min-w-0" data-testid="bill-about">
+      <span className="truncate">{primaryName(shop.name, shop.nameZh, locale)}</span>
+      {stands ? <span className="shrink-0 whitespace-pre"> · {stands}</span> : null}
+    </span>
+  );
   // The bill's name and how much is on it; under it, what was just added, in place of the hint. With `total`, what it comes to: the peeking bill only.
   const summary = (total: boolean) => (
     <span className="flex w-full items-center justify-between gap-3">
       <span className="min-w-0 flex-1">
-        <span className="block font-display text-lg leading-tight">
+        <span className={`block font-display leading-tight ${total ? "text-[1.0625rem]" : "text-lg"}`}>
           {t("yourBill")}
           {/* An empty bill says so once, in its body. */}
           {billItems > 0 ? (
@@ -320,7 +407,7 @@ export function BillSheet({ shop, menu, wide, startOpen = false }: { shop: Shop;
             </>
           ) : null}
         </span>
-        <span className="block h-5 type-hint text-ink-soft">
+        <span className={`block type-hint text-ink-soft ${total ? "h-4" : "mt-0.5 h-5"}`}>
           <States
             className="fill"
             align="start"
@@ -331,7 +418,7 @@ export function BillSheet({ shop, menu, wide, startOpen = false }: { shop: Shop;
                   {t("cartPayingBy").replace("{name}", guestLabel(payingBy, t("guestN")))}
                 </span>
               ) : (
-                <span className="block truncate">{wide ? "" : t("billPeekHint")}</span>
+                total ? <span className="block truncate">{t("billPeekHint")}</span> : about
               ),
               added: (
                 <span key={ticker?.id} className={`ticker block truncate font-medium ${ticker?.alert ? "text-bad-ink" : "text-accent-ink"}`} role={ticker?.alert ? "alert" : undefined} data-testid={ticker?.alert ? "cart-problem" : "bill-ticker"}>
@@ -343,16 +430,21 @@ export function BillSheet({ shop, menu, wide, startOpen = false }: { shop: Shop;
         </span>
       </span>
       {total && billSum !== null ? (
-        <span className="shrink-0 font-display text-2xl tabular-nums" data-testid="basket-total">
+        <span className="shrink-0 font-display text-2xl tracking-[-0.02em] tabular-nums" data-testid="basket-total">
           <Roll>{formatPence(billSum)}</Roll>
         </span>
       ) : null}
     </span>
   );
-  const body = placed ? (
-    <PayingView shop={shop} menu={menu} placed={placed} stamp={stamp} lapsed={lapsed} onBack={backToBill} onPaidAfterAll={paidAfterAll} />
+  const body = placed && !placed.here ? (
+    <PayingView shop={shop} menu={menu} placed={placed} stamp={stamp} lapsed={lapsed} taken={taken} unheard={unheard} onTaken={onTaken} onBack={backToBill} onPaidAfterAll={paidAfterAll} />
   ) : (
-    <Checkout shop={shop} menu={menu} bill={{ open: state === "open", scroller, onPlaced }} />
+    <Checkout
+      key={visit}
+      shop={shop}
+      menu={menu}
+      bill={{ open: state === "open", over: !wide, seen: wide || state === "open", scroller, onPlaced, placed, stamp, lapsed, taken, unheard, onTaken, onBack: backToBill, onPaidAfterAll: paidAfterAll }}
+    />
   );
   const stamped = stamp ? (
     <div className="bill-stamp" data-kind={stamp} data-testid="bill-stamp" role="status">
@@ -362,11 +454,13 @@ export function BillSheet({ shop, menu, wide, startOpen = false }: { shop: Shop;
 
   if (wide) {
     return (
-      <aside className="sticky top-20" aria-label={t("yourBill")}>
+      // Level with the tabs beside it, before the page scrolls and after.
+      <aside className="sticky top-[calc(var(--site-bar,4.5rem)+0.5rem)] mt-2" aria-label={t("yourBill")}>
         <div ref={slip} style={{ filter: "var(--slip-shadow)" }} data-testid="bill" data-bill-state={placed ? "paying" : "open"}>
-          <div ref={panel} className="torn-both relative flex max-h-[var(--bill-room,calc(100dvh-6.5rem))] flex-col bg-slip text-slip-ink">
-            <div ref={handle} className="px-5 pb-2" data-testid={items > 0 && !placed ? "basket-bar" : undefined}>
+          <div ref={panel} className="torn-foot relative flex max-h-[var(--bill-room,calc(100dvh-6.5rem))] flex-col bg-slip text-slip-ink">
+            <div ref={handle} className="px-5" data-testid={items > 0 && !placed ? "basket-bar" : undefined}>
               {summary(false)}
+              <div aria-hidden className="bill-rule mt-3.5" />
             </div>
             {body}
             {stamped}
@@ -393,8 +487,8 @@ export function BillSheet({ shop, menu, wide, startOpen = false }: { shop: Shop;
         data-bill-state={placed ? "paying" : state}
       >
         <div className="torn-top relative flex h-full flex-col bg-slip text-slip-ink">
-          <div ref={handle} className="touch-none px-5 pb-2 select-none" onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerUp}>
-            <span aria-hidden className="mx-auto mb-2 block h-1.5 w-11 rounded-full bg-slip-ink/20" />
+          <div ref={handle} className="touch-none px-clear-5 pb-1.5 select-none" onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerUp}>
+            <span aria-hidden className="mx-auto mb-1.5 block h-1.5 w-11 rounded-full bg-slip-ink/20" />
             {/* Peeking, it is one button that says what is on it; up, its name and the way down. The two hand over in one place as the bill moves. */}
             <States
               className="fill"
@@ -405,9 +499,9 @@ export function BillSheet({ shop, menu, wide, startOpen = false }: { shop: Shop;
                   <span className="block" inert={up || undefined}>
                     <button
                       type="button"
-                      className="block w-full cursor-pointer text-left"
+                      className="relative block w-full cursor-pointer text-left after:absolute after:-inset-x-5 after:-top-3 after:-bottom-2"
                       aria-expanded={false}
-                      aria-label={billSum === null ? label : `${label}, ${formatPence(billSum)}`}
+                      aria-label={[label, payingBy ? t("cartPayingBy").replace("{name}", guestLabel(payingBy, t("guestN"))) : t("billPeekHint"), billSum === null ? "" : formatPence(billSum)].filter(Boolean).join(", ")}
                       onClick={() => {
                         // A drag that ended here is not a tap.
                         if (dragged.current) {
@@ -424,9 +518,12 @@ export function BillSheet({ shop, menu, wide, startOpen = false }: { shop: Shop;
                 ),
                 up: (
                   <span className="flex min-h-control items-center justify-between gap-3" inert={!up || undefined}>
-                    <span className="font-display text-lg">{t("yourBill")}</span>
+                    <span className="min-w-0">
+                      <span className="block font-display text-lg leading-tight">{t("yourBill")}</span>
+                      <span className="mt-0.5 block type-hint text-ink-soft">{about}</span>
+                    </span>
                     {stamp ? null : (
-                      <button type="button" aria-label={t("closeBill")} className="press grid size-control cursor-pointer place-items-center rounded-full bg-tint-2 hover:bg-tint-3" onClick={closeBill} data-testid="bill-close">
+                      <button type="button" aria-label={t("closeBill")} className="press grid size-control shrink-0 cursor-pointer place-items-center rounded-full bg-ink text-paper hover:bg-ink-deep" onClick={closeBill} data-testid="bill-close">
                         <DownIcon />
                       </button>
                     )}
@@ -435,7 +532,10 @@ export function BillSheet({ shop, menu, wide, startOpen = false }: { shop: Shop;
               }}
             />
           </div>
-          <div className="bill-body flex min-h-0 flex-1 flex-col">{body}</div>
+          <div className="bill-body flex min-h-0 flex-1 flex-col">
+            <div aria-hidden className="bill-rule mx-clear-5 mt-1.5 shrink-0" />
+            {body}
+          </div>
           {stamped}
         </div>
       </div>
@@ -444,14 +544,15 @@ export function BillSheet({ shop, menu, wide, startOpen = false }: { shop: Shop;
 }
 
 /**
- * The bill once the order is placed: what it is for, and for a card order
- * still to be paid the way to pay (Stripe's form). Its foot is the
- * checkout's, carried on (DAN-114): the total, and the one button, which is
- * "Pay" for a card still to be paid, turns to a spinner while Stripe takes
- * the payment, and to "Paid" on green once it has; an order sent to be paid
- * another way says "Sent". Then the bill is stamped and sent up. A demo
- * shop's card order was paid before it was sent (DAN-110), so it has no way
- * to pay here.
+ * The bill once the order is placed: what it is for. A card order is paid on
+ * the checkout's own last step instead (DAN-242, DAN-218), and comes here to
+ * be paid only when the shop's cards moved between Stripe and Square while
+ * the page was open. Its foot is the checkout's, carried on (DAN-114): the
+ * total, and the one button, which is "Pay" for a card still to be paid,
+ * turns to a spinner while the card is taken, and to "Paid" on green once it
+ * has; an order sent to be paid another way says "Sent". Then the bill is
+ * stamped and sent up. A demo shop's card order was paid before it was sent
+ * (DAN-110), so it has no way to pay here.
  *
  * At a table (DAN-145), the table's cart waits for the payment, and the
  * guest paying can go back to the bill instead: the shop cancels the
@@ -465,6 +566,9 @@ function PayingView({
   placed,
   stamp,
   lapsed,
+  taken,
+  unheard,
+  onTaken,
   onBack,
   onPaidAfterAll,
 }: {
@@ -473,40 +577,18 @@ function PayingView({
   placed: Placed;
   stamp: "paid" | "sent" | null;
   lapsed: boolean;
+  /** The payment has been taken: the button keeps turning until the shop's word comes back and the bill is stamped. */
+  taken: boolean;
+  /** It has been taken, and nobody has said for ten seconds how the order stands (DAN-259). */
+  unheard: boolean;
+  onTaken: (token: string) => void;
   onBack: () => void;
   onPaidAfterAll: (order: PublicOrder | null) => void;
 }) {
   const { t, locale } = useI18n();
   const { order, token, table } = placed;
   const toPay = order.status === "awaiting_payment" && order.payment.method === "card";
-  // Going back to the bill from a table's payment: on its way, or why it did not.
-  const [back, setBack] = useState<"busy" | "failed" | "paid" | null>(null);
   const timeUp = Boolean(table) && lapsed && !stamp;
-  const goBack = async () => {
-    if (!table || back === "busy") return;
-    setBack("busy");
-    try {
-      await cancelTablePayment(table);
-      onBack();
-      return;
-    } catch (error) {
-      const code = error instanceof ApiError ? error.code : "error";
-      if (code === "already_paid" || code === "not_paying") {
-        // Ended already: paid (stamped here too) or lapsed (back to the bill).
-        const now = await loadOrder(token).catch(() => null);
-        if (now?.status === "expired") {
-          onBack();
-          return;
-        }
-        if (code === "already_paid" || (now && now.status !== "awaiting_payment")) {
-          setBack("paid");
-          onPaidAfterAll(now);
-          return;
-        }
-      }
-      setBack("failed");
-    }
-  };
   const formId = useId();
   const [card, setCard] = useState<CardState>({ ready: false, paying: false });
   // The button arrives as the checkout's left it, turning; its next state hands over from that a frame on.
@@ -515,27 +597,21 @@ function PayingView({
     const frame = window.requestAnimationFrame(() => setSettled(true));
     return () => window.cancelAnimationFrame(frame);
   }, []);
-  // Once Stripe has the payment the button keeps turning until the shop's word comes back and the bill is stamped.
-  const [taken, setTaken] = useState(false);
   const state = !settled ? "busy" : stamp ? "done" : toPay && card.ready && !card.paying && !taken ? "idle" : "busy";
   return (
     <>
-      <div className="arrive min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-5" data-testid="bill-paying">
-        <div className="pt-2 text-center">
-          <p className="font-display text-xl leading-tight">{primaryName(shop.name, shop.nameZh, locale)}</p>
-          <p className="mt-0.5 type-label text-ink-soft">
-            {t("billTitle")} · {t("awaitingNumber")}
-          </p>
-        </div>
-        <ul className="mt-3 divide-y divide-dashed divide-slip-ink/20 border-y border-dashed border-slip-ink/25">
+      <div className="arrive min-h-0 flex-1 overflow-y-auto overscroll-contain px-clear-5 pb-5" data-testid="bill-paying">
+        <ul className="pt-1.5">
           {order.lines.map((line, at) => {
             // A drink keeps its cup beside it, as it was built (DAN-120).
             const cup = lineLook(menu.items, line);
             return (
-              <li key={at} className="flex items-start gap-3 py-2.5">
+              <li key={at} className="flex items-start gap-3 py-2">
                 {cup ? <LineCup look={cup} /> : null}
                 <span className="min-w-0 flex-1">
-                  <span className="font-display tabular-nums">{line.qty} ×</span> {primaryName(line.nameEn, line.nameZh, locale)}
+                  <span className="font-semibold">
+                    <span className="font-display tabular-nums">{line.qty} ×</span> {primaryName(line.nameEn, line.nameZh, locale)}
+                  </span>
                   {line.options?.length ? <span className="block type-hint text-ink-soft">{line.options.map((option) => primaryName(option.nameEn, option.nameZh, locale)).join(" · ")}</span> : null}
                 </span>
                 <span className="shrink-0 font-display tabular-nums">{formatPence(line.totalPence ?? line.unitPricePence * line.qty)}</span>
@@ -549,7 +625,7 @@ function PayingView({
             ...(order.promo ? [{ key: "promo", label: t("promoLine").replace("{code}", order.promo.code), rate: promoRate(order.promo), amount: signedPence(order.promo.amountPence) }] : []),
             ...(order.deliveryFeePence ? [{ key: "fee", label: t("deliveryFee"), rate: "", amount: formatPence(order.deliveryFeePence) }] : []),
           ].map((row) => (
-            <li key={row.key} className="flex items-start justify-between gap-3 py-2.5" data-testid={`bill-paying-${row.key}`}>
+            <li key={row.key} className="flex items-start justify-between gap-3 py-2" data-testid={`bill-paying-${row.key}`}>
               <span className="min-w-0">
                 {row.label}
                 {row.rate ? <span className="ml-2 type-hint text-ink-soft">{row.rate}</span> : null}
@@ -561,50 +637,23 @@ function PayingView({
         {/* Only a card order still to be paid has a way to pay here: a bank transfer's details are on the order's own page, and an order paid at the shop is paid there. */}
         {toPay ? (
           <>
-            <p className="mt-3 mb-4 type-hint text-ink-soft">{t("payToSend")}</p>
+            <p className="mt-2 mb-4 type-hint text-ink-soft">{t("payToSend")}</p>
             {/* Paid: the way to pay steps back, and the stamp has the bill. */}
             <div className={`transition-opacity duration-300 ${stamp || timeUp ? "pointer-events-none opacity-15" : ""}`} inert={stamp !== null || timeUp || undefined}>
-              <PayStep
-                shop={shop}
-                order={order}
-                token={token}
-                formId={formId}
-                onState={setCard}
-                onPaid={() => {
-                  setTaken(true);
-                  void loadOrder(token).catch(() => undefined);
-                }}
-              />
+              <PayStep shop={shop} order={order} token={token} formId={formId} onState={setCard} onPaid={() => onTaken(token)} />
             </div>
             {/* At a table: the time ran out, or the guest goes back to the bill, giving the payment up (DAN-145). */}
-            {table && !stamp ? (
-              <div className="mt-4" data-testid="pay-table-back">
-                {timeUp ? (
-                  <Notice tone="warn" className="mb-2" data-testid="pay-lapsed">
-                    {t("payLapsed")}
-                  </Notice>
-                ) : null}
-                {back === "failed" ? (
-                  <Notice tone="alert" className="mb-2" data-testid="pay-back-failed">
-                    {t("backToBillFailed")}
-                  </Notice>
-                ) : null}
-                {back === "paid" ? (
-                  <Notice tone="ok" className="mb-2">
-                    {t("errAlreadyPaid")}
-                  </Notice>
-                ) : null}
-                {back === "paid" ? null : (
-                  <LinkButton disabled={back === "busy" || taken} onClick={() => void goBack()} data-testid="pay-back-to-bill">
-                    <ArrowIcon back />
-                    {t("backToBill")}
-                  </LinkButton>
-                )}
-              </div>
-            ) : null}
+            {table && !stamp ? <TablePaymentBack token={token} table={table} timeUp={timeUp} taken={taken} onBack={onBack} onPaidAfterAll={onPaidAfterAll} /> : null}
           </>
         ) : null}
       </div>
+      <Collapse open={unheard} className="px-clear-5">
+        {unheard ? (
+          <div className="pb-3.5">
+            <NoAnswer shop={shop} />
+          </div>
+        ) : null}
+      </Collapse>
       <BillFoot total={formatPence(order.totalPence)} data-testid="bill-foot">
         <BillButton type="submit" form={toPay ? formId : undefined} state={timeUp ? "idle" : state} disabled={timeUp} done={t(stamp === "sent" ? "stampSent" : "stampPaid")} data-testid="pay-button">
           {t("payNow")} {formatPence(order.totalPence)}

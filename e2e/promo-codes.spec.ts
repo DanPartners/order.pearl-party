@@ -1,5 +1,6 @@
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
-import { cloud, cloudCommand, cloudShopOn, cloudShopSkip, makeCloudShop, owner, type CloudShop } from "./cloud-shop";
+import { readHead, toPay } from "./checkout";
+import { cloud, cloudCommand, cloudShopOn, cloudShopSkip, makeCloudShop, owner, standInStripe, type CloudShop } from "./cloud-shop";
 
 /**
  * Promo codes at checkout (RK, 10 Dec 2026, DAN-67), against a real Dan
@@ -43,15 +44,9 @@ async function withCodes(request: APIRequestContext, shop: CloudShop, codes: Rec
   for (const code of rest) await owner(request, shop.token, SAVE, { i: code });
 }
 
-/** Presses "Continue" until the checkout is on this step (DAN-76). */
-async function onTo(page: Page, step: string) {
-  const shown = page.getByTestId("checkout-step");
-  for (let pressed = 0; pressed < 8 && (await shown.getAttribute("data-step")) !== step; pressed++) await page.getByTestId("checkout-next").click();
-  await expect(shown).toHaveAttribute("data-step", step);
-}
-
 /** The shop's menu with nothing kept from before, the duck in the basket (and the rice too, when asked), and the bill open. */
 async function billWith(page: Page, shop: CloudShop, rice: boolean) {
+  await standInStripe(page);
   await page.goto(`/${shop.address}`);
   await page.evaluate(() => localStorage.clear());
   await page.reload();
@@ -101,20 +96,25 @@ test("a customer's code is refused in their words, then taken off the food on th
   await expect(page.getByTestId("checkout-total")).toHaveText("£14.13");
   await picture(page, "2-code-on-the-bill");
 
-  // Once per customer goes by the phone number: the details cannot be skipped, as they could be without the code.
-  await onTo(page, "check-allergens");
-  await page.getByTestId("allergen-confirm").check();
-  await onTo(page, "details");
-  await expect(page.getByTestId("skip-details")).toHaveCount(0);
+  // Once per customer goes by the phone number: the details are asked for before the order goes, even paying by card,
+  // which without the code would go to the kitchen first and have them added after (DAN-165).
+  await toPay(page, { payWith: "card" });
+  await expect(page.getByTestId("checkout-details")).toBeVisible();
+  await expect(page.getByTestId("details-later")).toHaveCount(0);
+  // Paid at the counter, after all.
+  await page.getByTestId("checkout-back").click();
+  await toPay(page, { payWith: "at_shop" });
   const name = `Promo ${Date.now()}`;
   const phone = `07700 9${String(Date.now()).slice(-5)}`;
   await page.getByLabel("Name").fill(name);
+  const checked = page.waitForRequest((asked) => (asked.postData() ?? "").includes("quote") && (asked.postData() ?? "").includes(phone));
   await page.getByLabel("Phone number").fill(phone);
-  // The code is checked again with the phone; the customer stays on the step to pay while it is.
-  await page.getByTestId("checkout-next").click();
+  // The code is checked again once the phone number is given; the customer stays on the page while it is.
+  await page.getByLabel("Phone number").blur();
+  await checked;
   await expect(page.getByTestId("checkout-step")).toHaveAttribute("data-step", "pay");
   await expect(page.getByTestId("checkout-total")).toHaveText("£14.13");
-  await page.getByTestId("pay-at_shop").check();
+  await expect(page.getByTestId("promo-dropped")).toHaveCount(0);
   await page.getByTestId("send-order").click();
 
   // The order's page: the code is on the bill, under the food.
@@ -131,14 +131,9 @@ test("a customer's code is refused in their words, then taken off the food on th
   await billWith(page, shop, true);
   await typeCode(page, "LUNCH10");
   await expect(page.getByTestId("checkout-total")).toHaveText("£14.13");
-  await onTo(page, "check-allergens");
-  await page.getByTestId("allergen-confirm").check();
-  await onTo(page, "details");
-  await page.getByLabel("Name").fill(`${name} again`);
-  await page.getByLabel("Phone number").fill(phone);
-  await page.getByTestId("checkout-next").click();
-  // Said on the step the customer is on, with the bill as it is now.
-  await expect(page.getByTestId("checkout-step")).toHaveAttribute("data-step", "pay");
+  await toPay(page, { payWith: "at_shop", name: `${name} again`, phone });
+  await page.getByLabel("Phone number").blur();
+  // Said by the total and the button, before the order is sent, with the bill as it is now.
   const dropped = page.getByTestId("promo-dropped");
   await expect(dropped).toHaveText("You've used this code as many times as allowed.");
   await expect(dropped).toHaveAttribute("data-code", "promo_used_by_you");
@@ -155,20 +150,24 @@ test("a code that takes the bill to £0 is a free order: nothing to pay, no card
   await typeCode(page, "opening");
   await expect(page.getByTestId("checkout-promo-amount")).toHaveText("-£11.80");
   await expect(page.getByTestId("checkout-total")).toHaveText("£0.00");
-  await onTo(page, "check-allergens");
-  await page.getByTestId("allergen-confirm").check();
-  await onTo(page, "details");
-  // Not once per customer: the details may be skipped.
-  await page.getByTestId("skip-details").click();
-  await expect(page.getByTestId("checkout-step")).toHaveAttribute("data-step", "pay");
+  // Not once per customer, and nothing to pay: no details asked for, they can be added on the order page after (DAN-165).
+  await expect(page.getByTestId("checkout-next")).toContainText("Continue");
+  await toPay(page);
+  await expect(page.getByTestId("checkout-details")).toHaveCount(0);
+  await expect(page.getByTestId("details-later")).toBeVisible();
   await expect(page.getByTestId("free-order")).toHaveText("Nothing to pay");
   await expect(page.getByTestId("checkout-step").getByRole("heading", { level: 2 })).toHaveText("Free order");
   await expect(page.getByTestId("pay-card")).toHaveCount(0);
   await expect(page.getByTestId("send-order")).toContainText("Send");
   await picture(page, "5-free-order-nothing-to-pay");
 
+  const head = await readHead(page);
   await page.getByTestId("send-order").click();
   await expect(page.getByTestId("order-status")).toBeVisible({ timeout: 10_000 });
+  // Nothing waits for a payment, so the bill never says that the number does (DAN-211, text 78).
+  const said = await head();
+  expect(said.join()).not.toContain("Number given once paid");
+  expect(said.at(-1)).toMatch(/Order #\d{4}$/);
   // Paid as it is, so nothing at the counter; the bill says how.
   await expect(page.getByTestId("pay-at-counter")).toHaveCount(0);
   await expect(page.getByTestId("bill-payment")).toContainText("Free order");

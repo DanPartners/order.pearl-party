@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ApiError, apiBase, call, graphqlUrl, isToken, loadOrder, loadShop, orderFields, placeOrder, quote, shopName, knowsConstraints } from "./api";
+import { ApiError, apiBase, call, graphqlUrl, isToken, loadOrder, loadShop, notifyMe, orderFields, placeOrder, pushKey, quote, setMyDetails, shopName, knowsConstraints, knowsSendKeys } from "./api";
 
 function fake(body: unknown, status = 200) {
   const seen: { url: string; init: RequestInit }[] = [];
@@ -53,6 +53,25 @@ describe("public API client", () => {
     expect(orderFields()).not.toContain("wait {");
     // Placing an order never asks for it: the order's own page does.
     expect(orderFields(false)).not.toContain("wait {");
+  });
+
+  it("asks for the customer's own phone and whether their details can still be added (DAN-165)", async () => {
+    const { fetchImpl, seen } = fake({ data: { order: { number: 3, phone: "", detailsOpen: true } } });
+    const order = await loadOrder("a".repeat(32), { fetchImpl, base: "https://api.shop.example", shop: "goldendragon.dan.partners" });
+    expect(String(JSON.parse(String(seen[0].init.body)).query)).toContain("phone detailsOpen");
+    expect(order.detailsOpen).toBe(true);
+  });
+
+  it("sends the name and phone added after the order went, by its private link (DAN-165)", async () => {
+    const { fetchImpl, seen } = fake({ data: { setMyDetails: { number: 3, customerName: "Sam", phone: "07700 900123", detailsOpen: true } } });
+    const order = await setMyDetails("a".repeat(32), "Sam", "07700 900123", { fetchImpl, base: "https://api.shop.example", shop: "goldendragon.dan.partners" });
+    const body = JSON.parse(String(seen[0].init.body)) as { query: string; variables: Record<string, unknown> };
+    expect(body.query).toContain("setMyDetails(token: $token, customerName: $customerName, phone: $phone)");
+    expect(body.variables).toEqual({ token: "a".repeat(32), customerName: "Sam", phone: "07700 900123" });
+    expect(order.customerName).toBe("Sam");
+    // Refused by the shop: the code comes back to say why.
+    const refused = fake({ errors: [{ message: "No.", extensions: { code: "order_finished" } }] });
+    await expect(setMyDetails("a".repeat(32), "Sam", "07700 900123", { fetchImpl: refused.fetchImpl, base: "https://api.shop.example", shop: "goldendragon.dan.partners" })).rejects.toMatchObject({ code: "order_finished" });
   });
 
   it("posts to the cloud's /graphql, naming the shop, without cookies or a referrer", async () => {
@@ -112,7 +131,7 @@ describe("public API client", () => {
 
     // An older cloud refuses the fields it does not know: asked again without them, one at a time.
     const seen: string[] = [];
-    const newer = [" promoCodes", " demo }", "brand {", "acceptingOrders open", "level targets", "constraintGroups {", "payments { table {"];
+    const newer = [" tablePaysAtEnd", " serving {", " bookings {", " promoCodes", " demo }", "brand {", "acceptingOrders open", "level targets", "constraintGroups {", "payments { table {"];
     const older = (_input: RequestInfo | URL, init?: RequestInit) => {
       const { query } = JSON.parse(String(init?.body)) as { query: string };
       seen.push(query);
@@ -120,8 +139,17 @@ describe("public API client", () => {
       return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } }));
     };
     const plain = await loadShop({ fetchImpl: older, base: "https://api.shop.example", shop: "goldendragon.dan.partners" });
-    // Without promo codes, then without whether it is a demo, then without the shop's colour and logo, then without open and closed, then without add-on levels, then without groups of constraints, then without each way's payments.
-    expect(seen).toHaveLength(8);
+    // Without when a table pays, then without what is served now, then without bookings, then without promo codes, then without whether it is a demo, then without the shop's colour and logo, then without open and closed, then without add-on levels, then without groups of constraints, then without each way's payments.
+    expect(seen).toHaveLength(11);
+    expect(seen[0]).toContain(" tablePaysAtEnd");
+    seen.shift();
+    expect(seen[0]).not.toContain(" tablePaysAtEnd");
+    expect(seen[0]).toContain(" serving {");
+    seen.shift();
+    expect(seen[0]).not.toContain(" serving {");
+    expect(seen[0]).toContain(" bookings {");
+    seen.shift();
+    expect(seen[0]).not.toContain(" bookings {");
     expect(seen[0]).toContain(" promoCodes");
     expect(seen[1]).not.toContain(" promoCodes");
     expect(seen[1]).toContain(" demo }");
@@ -160,7 +188,7 @@ describe("public API client", () => {
     expect(String(modern.seen[0].init.body)).toContain("brand { colour logo }");
     expect(now.shop.brand?.logo).toBe(`images/${hash}`);
     // In the site's own look (DAN-100): its warm paper, led by the shop's colour.
-    expect(now.shop.theme).toMatchObject({ preset: "custom", typeface: "plex", custom: { accent: "#1f6f4a", paper: "#f8f4ee" } });
+    expect(now.shop.theme).toMatchObject({ preset: "custom", typeface: "plex", custom: { accent: "#1f6f4a", paper: "#f4efe4" } });
     const seen: string[] = [];
     const fetchImpl = (_input: RequestInfo | URL, init?: RequestInit) => {
       const { query } = JSON.parse(String(init?.body)) as { query: string };
@@ -171,8 +199,8 @@ describe("public API client", () => {
       return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } }));
     };
     const before = await loadShop({ fetchImpl, base: "https://api.shop.example", shop: "goldendragon" });
-    // Without promo codes and whether it is a demo first, then without the colour and logo.
-    expect(seen).toHaveLength(4);
+    // Without when a table pays, what is served now, bookings, promo codes and whether it is a demo first, then without the colour and logo.
+    expect(seen).toHaveLength(7);
     expect(before.shop.brand).toBeUndefined();
     expect(before.shop.theme.preset).toBe("seal");
   });
@@ -184,7 +212,7 @@ describe("public API client", () => {
     const now = await loadShop({ fetchImpl: modern.fetchImpl, base: "https://api.shop.example", shop: "demo" });
     expect(modern.seen).toHaveLength(1);
     expect(modern.seen[0].url).toBe("https://api.shop.example/graphql?shop=demo");
-    expect(String(modern.seen[0].init.body)).toContain(" demo }");
+    expect(String(modern.seen[0].init.body)).toContain(" demo ");
     expect(now.shop.demo).toBe(true);
     // A real shop's answer says false; one without the field is a real shop.
     const real = fake({ data: { shop: { ...shop, demo: false }, catalog: { categories: [], items: [] }, addons: [] } });
@@ -194,11 +222,12 @@ describe("public API client", () => {
     const fetchImpl = (_input: RequestInfo | URL, init?: RequestInit) => {
       const { query } = JSON.parse(String(init?.body)) as { query: string };
       seen.push(query);
-      const body = query.includes(" demo }") ? { data: null, errors: [{ message: 'Unknown field "demo" on type "PublicShop".' }] } : { data: { shop: before, catalog: { categories: [], items: [] }, addons: [] } };
+      const body = query.includes(" demo") ? { data: null, errors: [{ message: 'Unknown field "demo" on type "PublicShop".' }] } : { data: { shop: before, catalog: { categories: [], items: [] }, addons: [] } };
       return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } }));
     };
     const older = await loadShop({ fetchImpl, base: "https://api.shop.example", shop: "demo" });
-    expect(seen).toHaveLength(3);
+    // Without when a table pays, what is served now, bookings and promo codes first, then without whether it is a demo.
+    expect(seen).toHaveLength(6);
     expect(older.shop.demo).toBe(false);
   });
 
@@ -226,8 +255,8 @@ describe("public API client", () => {
       return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } }));
     };
     const before = await loadShop({ fetchImpl, base: "https://api.shop.example", shop: "goldendragon" });
-    // Asked with promo codes, whether it is a demo, the shop's colour and open and closed, then without each in turn.
-    expect(seen).toHaveLength(5);
+    // Asked with when a table pays, what is served now, bookings, promo codes, whether it is a demo, the shop's colour and open and closed, then without each in turn.
+    expect(seen).toHaveLength(8);
     expect(before.shop.ordering?.open).toBeUndefined();
   });
 
@@ -243,9 +272,9 @@ describe("public API client", () => {
       return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } }));
     };
     const loaded = await loadShop({ fetchImpl, base: "https://api.shop.example", shop: "goldendragon" });
-    // Asked with promo codes, whether it is a demo, the colour, open and closed and levels, then without each in turn.
-    expect(seen).toHaveLength(6);
-    expect(seen[5]).toContain("constraintGroups {");
+    // Asked with when a table pays, what is served now, bookings, promo codes, whether it is a demo, the colour, open and closed and levels, then without each in turn.
+    expect(seen).toHaveLength(9);
+    expect(seen[8]).toContain("constraintGroups {");
     expect(loaded.menu.addons).toEqual([
       { id: "sauce", scope: "item", level: "category", targets: [] },
       { id: "bag", scope: "bill", level: "bill", targets: [] },
@@ -268,9 +297,9 @@ describe("public API client", () => {
       return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } }));
     };
     const loaded = await loadShop({ fetchImpl, base: "https://api.shop.example", shop: "goldendragon" });
-    expect(seen).toHaveLength(8);
-    expect(seen[7]).not.toContain("payments { table {");
-    expect(seen[7]).toContain("options { id");
+    expect(seen).toHaveLength(11);
+    expect(seen[10]).not.toContain("payments { table {");
+    expect(seen[10]).toContain("options { id");
     expect(loaded.shop.ordering?.payments).toBeUndefined();
     expect(loaded.menu.addons).toEqual([{ id: "bag", level: "bill", targets: [] }]);
   });
@@ -320,9 +349,100 @@ describe("public API client", () => {
       return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } }));
     };
     const before = await loadShop({ fetchImpl, base: "https://api.shop.example", shop: "goldendragon" });
-    expect(seen).toHaveLength(2);
-    expect(seen[1]).toContain("ordering { acceptingOrders open");
+    // Without when a table pays, what is served now and bookings first, then without promo codes.
+    expect(seen).toHaveLength(5);
+    expect(seen[4]).toContain("ordering { acceptingOrders open");
+    expect(seen[4]).not.toContain(" promoCodes");
     expect(before.shop.ordering.promoCodes).toBeUndefined();
+  });
+
+  it("asks when a table pays (DAN-239), and sends a cloud from before no key with an order (DAN-257)", async () => {
+    const shop = { name: "Golden Dragon", theme: null, ordering: { acceptingOrders: true, open: true, promoCodes: false, tablePaysAtEnd: true } };
+    const modern = fake({ data: { shop, catalog: { categories: [], items: [] }, addons: [] } });
+    const now = await loadShop({ fetchImpl: modern.fetchImpl, base: "https://api.shop.example", shop: "goldendragon" });
+    expect(modern.seen).toHaveLength(1);
+    expect(String(modern.seen[0].init.body)).toContain("ordering { acceptingOrders open promoCodes tablePaysAtEnd");
+    expect(now.shop.ordering.tablePaysAtEnd).toBe(true);
+    expect(knowsSendKeys()).toBe(true);
+    const seen: string[] = [];
+    const fetchImpl = (_input: RequestInfo | URL, init?: RequestInit) => {
+      const { query } = JSON.parse(String(init?.body)) as { query: string };
+      seen.push(query);
+      const body = query.includes(" tablePaysAtEnd")
+        ? { data: null, errors: [{ message: 'Unknown field "tablePaysAtEnd" on type "PublicOrdering".' }] }
+        : { data: { shop: { name: "Golden Dragon", theme: null, ordering: { acceptingOrders: true, open: true } }, catalog: { categories: [], items: [] }, addons: [] } };
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } }));
+    };
+    const before = await loadShop({ fetchImpl, base: "https://api.shop.example", shop: "goldendragon" });
+    expect(seen).toHaveLength(2);
+    expect(seen[1]).toContain(" serving {");
+    expect(before.shop.ordering.tablePaysAtEnd).toBeUndefined();
+    expect(knowsSendKeys()).toBe(false);
+    await loadShop({ fetchImpl: modern.fetchImpl, base: "https://api.shop.example", shop: "goldendragon" });
+    expect(knowsSendKeys()).toBe(true);
+  });
+
+  it("asks whether the shop takes bookings (DAN-157), and a cloud from before offers none", async () => {
+    const shop = { name: "Golden Dragon", theme: null, ordering: { acceptingOrders: true, open: true }, bookings: { offered: true, largestParty: 8, daysAhead: 30 } };
+    const modern = fake({ data: { shop, catalog: { categories: [], items: [] }, addons: [] } });
+    const now = await loadShop({ fetchImpl: modern.fetchImpl, base: "https://api.shop.example", shop: "goldendragon" });
+    expect(modern.seen).toHaveLength(1);
+    expect(String(modern.seen[0].init.body)).toContain("bookings { offered largestParty daysAhead }");
+    expect(now.shop.bookings).toEqual({ offered: true, largestParty: 8, daysAhead: 30 });
+    const seen: string[] = [];
+    const fetchImpl = (_input: RequestInfo | URL, init?: RequestInit) => {
+      const { query } = JSON.parse(String(init?.body)) as { query: string };
+      seen.push(query);
+      const body = query.includes(" bookings {")
+        ? { data: null, errors: [{ message: 'Unknown field "bookings" on type "PublicShop".' }] }
+        : { data: { shop: { name: "Golden Dragon", theme: null, ordering: { acceptingOrders: true, open: true } }, catalog: { categories: [], items: [] }, addons: [] } };
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } }));
+    };
+    const before = await loadShop({ fetchImpl, base: "https://api.shop.example", shop: "goldendragon" });
+    // Asked with when a table pays, what is served now and bookings first, then without each and with everything else.
+    expect(seen).toHaveLength(4);
+    expect(seen[3]).not.toContain(" bookings {");
+    expect(seen[3]).toContain(" promoCodes");
+    expect(before.shop.bookings).toBeUndefined();
+  });
+
+  it("asks what the shop is serving now (DAN-166), and a cloud from before serves everything on its menu", async () => {
+    const shop = { name: "Golden Dragon", theme: null, ordering: { acceptingOrders: true, open: true } };
+    // Breakfast is on; the lunch set is served all day, and its dish of a category that is not served comes with it.
+    const catalog = {
+      categories: [{ id: "breakfast", nameEn: "Breakfast", nameZh: "早餐", sort: 0 }, { id: "sets", nameEn: "Sets", nameZh: "套餐", sort: 1 }],
+      items: [{ id: "item-12", number: 12, categoryId: "breakfast" }, { id: "item-40", number: 40, categoryId: "sets" }, { id: "item-81", number: 81, categoryId: "rice" }],
+    };
+    const serving = { nothing: false, changesAt: "2026-12-17T11:30:00Z", menus: [{ id: "m1", nameEn: "Breakfast", nameZh: "早餐", until: "11:30" }], next: null };
+    const modern = fake({ data: { shop, catalog, addons: [], serving } });
+    const now = await loadShop({ fetchImpl: modern.fetchImpl, base: "https://api.shop.example", shop: "goldendragon" });
+    expect(modern.seen).toHaveLength(1);
+    expect(String(modern.seen[0].init.body)).toContain("serving { nothing changesAt menus { id nameEn nameZh until } next { at time daysAhead nameEn nameZh } }");
+    expect(now.menu.serving).toEqual({ menus: [{ id: "m1", nameEn: "Breakfast", nameZh: "早餐", until: "11:30" }], changesAt: "2026-12-17T11:30:00Z", nothing: false, next: null });
+    // The set's dish is kept to show what is in the set, and cannot be ordered alone.
+    expect(now.menu.items.map((item) => [item.number, item.notServed ?? false])).toEqual([
+      [12, false],
+      [40, false],
+      [81, true],
+    ]);
+    // A shop without menus by time of day says nothing is served by the clock: everything on its menu is.
+    const plain = fake({ data: { shop, catalog, addons: [], serving: { nothing: false, changesAt: null, menus: [], next: null } } });
+    expect((await loadShop({ fetchImpl: plain.fetchImpl, base: "https://api.shop.example", shop: "goldendragon" })).menu.serving).toBeNull();
+
+    const seen: string[] = [];
+    const fetchImpl = (_input: RequestInfo | URL, init?: RequestInit) => {
+      const { query } = JSON.parse(String(init?.body)) as { query: string };
+      seen.push(query);
+      const body = query.includes(" serving {") ? { data: null, errors: [{ message: 'Unknown field "serving" on type "PublicQuery".' }] } : { data: { shop, catalog: { categories: catalog.categories, items: catalog.items.slice(0, 2) }, addons: [] } };
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } }));
+    };
+    const before = await loadShop({ fetchImpl, base: "https://api.shop.example", shop: "goldendragon" });
+    // Asked with when a table pays and what is served now first, then without each and with everything else.
+    expect(seen).toHaveLength(3);
+    expect(seen[2]).not.toContain(" serving {");
+    expect(seen[2]).toContain(" bookings {");
+    expect(before.menu.serving).toBeNull();
+    expect(before.menu.items.every((item) => !item.notServed)).toBe(true);
   });
 
   it("prices a basket with a promo code, for the way of ordering and the phone number, and asks for what it takes off", async () => {
@@ -359,6 +479,9 @@ describe("public API client", () => {
     expect(String(plain.seen[0].init.body)).not.toContain("promo {");
     expect(orderFields(true)).toContain("promo { code kind value amountPence } payment { free }");
     expect(orderFields(false)).not.toContain("promo {");
+    // Which way it was paid online, with the same newer fields (DAN-244).
+    expect(orderFields(true)).toContain("payment { onlineWay }");
+    expect(orderFields(false)).not.toContain("onlineWay");
   });
 
   it("passes the server's error code through", async () => {
@@ -375,8 +498,55 @@ describe("public API client", () => {
     await expect(call("{ x }", {}, { fetchImpl: down, base: "https://x.example", shop: "goldendragon" })).rejects.toMatchObject({ code: "unreachable" });
   });
 
+  it("takes a gateway's page, or an answer cut short, for a shop that cannot be reached, and never for an older one (DAN-259)", async () => {
+    const where = { base: "https://api.shop.example", shop: "goldendragon.dan.partners" };
+    let asked = 0;
+    const page = (body: string, status: number) => () => {
+      asked += 1;
+      return Promise.resolve(new Response(body, { status }));
+    };
+    for (const [body, status] of [["<html>Bad gateway</html>", 502], ['{"data":{"order":{"num', 200], ["", 504]] as const) {
+      asked = 0;
+      await expect(loadOrder("a".repeat(32), { fetchImpl: page(body, status), ...where })).rejects.toMatchObject({ code: "unreachable" });
+      expect(asked).toBe(1);
+    }
+    // The shop's own word that it could not is one, however it is sent.
+    await expect(call("{ __typename }", {}, { fetchImpl: page('{"data":null}', 500), ...where })).rejects.toMatchObject({ code: "error" });
+  });
+
+  it("gives a question up when it is told to (DAN-259)", async () => {
+    const given = new AbortController();
+    const never = (_input: RequestInfo | URL, init?: RequestInit) => new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("given up"))));
+    const asking = loadOrder("a".repeat(32), { fetchImpl: never, base: "https://api.shop.example", shop: "goldendragon.dan.partners", signal: given.signal });
+    given.abort();
+    await expect(asking).rejects.toMatchObject({ code: "unreachable" });
+  });
+
   it("only looks up well-formed private links", () => {
     expect(isToken("0123456789abcdef0123456789abcdef")).toBe(true);
     for (const bad of ["", "abc", "0123456789ABCDEF0123456789ABCDEF", "../../graphql", "g".repeat(32)]) expect(isToken(bad)).toBe(false);
+  });
+  it("asks the cloud for its notification key, and offers nothing where there is none (DAN-187)", async () => {
+    const base = "https://cloud.dan.partners";
+    const yes = fake({ data: { pushKey: "BKey" } });
+    expect(await pushKey({ base, shop: "golden", fetchImpl: yes.fetchImpl })).toBe("BKey");
+    expect(JSON.parse(String(yes.seen[0].init.body)).query).toContain("pushKey");
+    // A cloud with no key, an older cloud that does not know the question, and no answer at all.
+    expect(await pushKey({ base, shop: "golden", fetchImpl: fake({ data: { pushKey: null } }).fetchImpl })).toBeNull();
+    expect(await pushKey({ base, shop: "golden", fetchImpl: fake({ errors: [{ message: 'Unknown field "pushKey"' }] }).fetchImpl })).toBeNull();
+    expect(await pushKey({ base, shop: "golden", fetchImpl: () => Promise.reject(new Error("offline")) })).toBeNull();
+  });
+
+  it("gives the cloud a phone's notification address for one order, by its private link (DAN-187)", async () => {
+    const base = "https://cloud.dan.partners";
+    const token = "a".repeat(64);
+    const phone = { endpoint: "https://fcm.googleapis.com/fcm/send/abc", p256dh: "phone-key", auth: "phone-secret" };
+    const ok = fake({ data: { notifyMe: "0123456789abcdef0123456789abcdef" } });
+    expect(await notifyMe(token, phone, "zh", { base, shop: "golden", fetchImpl: ok.fetchImpl })).toBe("0123456789abcdef0123456789abcdef");
+    const sent = JSON.parse(String(ok.seen[0].init.body));
+    expect(sent.variables).toEqual({ token, ...phone, locale: "zh" });
+    expect(sent.query).toMatch(/notifyMe\(token: \$token, endpoint: \$endpoint, p256dh: \$p256dh, auth: \$auth, locale: \$locale\)/);
+    const refused = fake({ errors: [{ message: "The order is ready.", extensions: { code: "already_ready" } }] });
+    await expect(notifyMe(token, phone, "en", { base, shop: "golden", fetchImpl: refused.fetchImpl })).rejects.toMatchObject({ code: "already_ready" });
   });
 });

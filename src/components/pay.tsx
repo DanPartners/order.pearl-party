@@ -18,15 +18,17 @@ import { Hint, Notice, TickIcon } from "./ui";
  * need (DAN-110).
  */
 const CardPayment = lazy(() => import("./card-payment").then((module) => ({ default: module.CardPayment })));
+const SquarePayment = lazy(() => import("./square-payment").then((module) => ({ default: module.SquarePayment })));
 
 /**
  * Paying for a placed card order (DAN-101), on the bill or on the order's
- * own page: Stripe's form. Whether it went through comes back on the order's
- * live channel; `onPaid` lets the page ask the shop to check with Stripe at
- * once. A demo shop's card order is paid before it is sent, with the
- * wallet's stand-in (`WalletSheet`), so it never comes here; if one did,
- * Stripe is still not loaded for it. On the bill the Pay button is the
- * bill's own (`formId`, `onState`: see `CardPayment`).
+ * own page: Stripe's form, or Square's for a shop that takes cards there
+ * (DAN-98). Whether it went through is the shop's to say: `onPaid` lets the
+ * page ask it until it does (`askUntilPaid`, DAN-259), and the order's live
+ * channel may say so first. A demo shop's card order is paid before it is
+ * sent, with the wallet's stand-in (`WalletSheet`), so it never comes here;
+ * if one did, Stripe is still not loaded for it. On the bill the Pay button
+ * is the bill's own (`formId`, `onState`: see `CardPayment`).
  */
 export function PayStep({
   shop,
@@ -44,6 +46,25 @@ export function PayStep({
   onState?: (state: CardState) => void;
 }) {
   const { t } = useI18n();
+  if (!shop.demo && order.squarePayment && shop.squareApplicationId && shop.squareLocationId) {
+    return (
+      <Suspense fallback={<Hint className="text-center">{t("paymentLoading")}</Hint>}>
+        <SquarePayment
+          applicationId={shop.squareApplicationId}
+          locationId={shop.squareLocationId}
+          environment={shop.squareEnvironment}
+          theme={shop.theme}
+          label={shop.name}
+          amountPence={order.totalPence}
+          customer={order}
+          place={() => Promise.resolve(token)}
+          onPaid={() => onPaid?.()}
+          formId={formId}
+          onState={onState}
+        />
+      </Suspense>
+    );
+  }
   if (!shop.demo && shop.stripePublishableKey && order.clientSecret) {
     return (
       <Suspense fallback={<Hint className="text-center">{t("paymentLoading")}</Hint>}>
