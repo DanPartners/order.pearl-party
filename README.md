@@ -61,6 +61,7 @@ Then open `http://localhost:3001/goldendragon`. The cloud must accept this site 
 npm test          # basket, API client, live channel, following an order, colour rules, checkout steps
 npm run lint
 npm run build
+npm run preview   # OpenNext build, then the Worker locally
 ```
 
 The end-to-end tests are under [Tests](#tests).
@@ -69,7 +70,7 @@ The end-to-end tests are under [Tests](#tests).
 
 ## Deploy
 
-**On Vercel (how shops run it, DAN-45).** One Vercel project for every shop, with `NEXT_PUBLIC_DAN_CLOUD_URL=https://cloud.dan.partners` and nothing else needed. Its domains are `order.dan.partners` (the shared ordering address), `*.dan.partners` (every shop's address) and each shop's own domain. Ryan creates the project, and the DNS and domains are in the cloud's DEPLOY.md, step 7. Nothing is set per shop.
+**On Cloudflare Workers (how shops run it, DAN-45).** One Worker, `dan-order-pearl-party`, for this shop, with `NEXT_PUBLIC_DAN_CLOUD_URL=https://cloud.dan.partners` set at build time and nothing else needed. Custom domains (`pearl-party.dan.partners`, and any shop domain) are attached after DNS cutover. Build-time public env is enough: this site holds no secrets. Create the R2 bucket `dan-order-pearl-party-inc-cache` once (OpenNext incremental cache), then `npm run deploy`. Nothing is set per shop.
 
 **Shop addresses.** The site finds its shop in one of two ways:
 

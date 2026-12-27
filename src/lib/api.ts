@@ -9,7 +9,7 @@ import type { Addon, DeliveryQuote, Menu, OrderLineInput, PlaceOrderInput, Publi
 /**
  * The shop's customer API, on the Dan cloud's one address (DAN-45):
  * `NEXT_PUBLIC_DAN_CLOUD_URL`, https://cloud.dan.partners. One copy of this site
- * serves every shop (on Vercel); each call names the shop the site is visited
+ * serves every shop (on Cloudflare Workers); each call names the shop the site is visited
  * for (`?shop=`), and that shop's own customer API answers.
  *
  * This site is open source and holds no secrets: the shop's API decides every
